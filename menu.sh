@@ -1162,11 +1162,11 @@ disable_dynamic_ssh_banner_system() {
 }
 
 disable_static_ssh_banner_in_sshd_config() {
-    sed -i.bak -E "s|^[[:space:]]*Banner[[:space:]]+$SSH_BANNER_FILE[[:space:]]*$|# Banner $SSH_BANNER_FILE|" /etc/ssh/sshd_config 2>/dev/null
+    sed -i.bak -E "s|^[[:space:]]*Banner[[:space:]]+${SSH_BANNER_FILE}[[:space:]]*$|# Banner $SSH_BANNER_FILE|" /etc/ssh/sshd_config 2>/dev/null
 }
 
 is_static_ssh_banner_enabled() {
-    grep -q -E "^[[:space:]]*Banner[[:space:]]+$SSH_BANNER_FILE[[:space:]]*$" /etc/ssh/sshd_config 2>/dev/null && [ -f "$SSH_BANNER_FILE" ]
+    grep -q -E "^[[:space:]]*Banner[[:space:]]+${SSH_BANNER_FILE}[[:space:]]*$" /etc/ssh/sshd_config 2>/dev/null && [ -f "$SSH_BANNER_FILE" ]
 }
 
 is_dynamic_ssh_banner_enabled() {
