@@ -1,0 +1,25 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Secrets & local runtime configs
+*.conf
+desec.conf
+panel.conf
+.env
+*.pem
+*.key
+*.crt
+
+# Backups & logs
+*.tar.gz
+*.log
+*.bak
+*.bak.*
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
