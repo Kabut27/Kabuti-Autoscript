@@ -2,6 +2,17 @@
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 APP_VERSION="1.0.0"
 
+case "${1:-}" in
+    --version|-v)
+        echo "Kabuti Autoscript v${APP_VERSION}"
+        exit 0
+        ;;
+    --help|-h)
+        echo "Usage: menu [--install-setup | --version | --help]"
+        exit 0
+        ;;
+esac
+
 C_RESET=$'\033[0m'
 C_BOLD=$'\033[1m'
 C_DIM=$'\033[2m'
@@ -5420,20 +5431,10 @@ main_menu() {
     done
 }
 
-case "${1:-}" in
-    --version|-v)
-        echo "Kabuti Autoscript v${APP_VERSION}"
-        exit 0
-        ;;
-    --help|-h)
-        echo "Usage: menu [--install-setup | --version | --help]"
-        exit 0
-        ;;
-    --install-setup)
-        initial_setup
-        exit 0
-        ;;
-esac
+if [[ "${1:-}" == "--install-setup" ]]; then
+    initial_setup
+    exit 0
+fi
 
 require_interactive_terminal
 sync_runtime_components_if_needed
