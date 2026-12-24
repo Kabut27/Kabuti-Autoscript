@@ -5035,7 +5035,7 @@ generate_client_config() {
         echo -e "\n🔹 ${C_BOLD}Kabuti Proxy (WS / HTTP Injector / Dark Tunnel)${C_RESET}:"
         echo -e "   • Host: $host_domain"
         echo -e "   • Port(s): $kp_ports"
-        echo -e "   • Payload: GET / HTTP/1.1[crlf]Host: $host_domain[crlf]Upgrade: websocket[crlf]x-kabuti-backend-port: 22[crlf][crlf]"
+        echo -e "   • Payload: GET / HTTP/1.1[crlf]Host: ${host_domain}[crlf]Upgrade: websocket[crlf]x-kabuti-backend-port: 22[crlf][crlf]"
     fi
 
     # 2. HAProxy edge stack
