@@ -1,6 +1,6 @@
 #!/bin/bash
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
-APP_VERSION="1.0.0"
+APP_VERSION="1.1.0"
 
 case "${1:-}" in
     --version|-v)
@@ -87,7 +87,17 @@ PANEL_HTML_FILE="$DB_DIR/panel/index.html"
 PANEL_CONF="$DB_DIR/panel.conf"
 PANEL_SERVICE_FILE="/etc/systemd/system/kabuti-autoscript-panel.service"
 PANEL_PORT=44380
-PANEL_REPO_BASE="https://raw.githubusercontent.com/Kabut27/Kabuti-Autoscript/main/panel"
+REPO_RAW_BASE="https://raw.githubusercontent.com/Kabut27/Kabuti-Autoscript/main"
+PANEL_REPO_BASE="$REPO_RAW_BASE/panel"
+BOT_REPO_BASE="$REPO_RAW_BASE/bot"
+
+# --- Telegram Bot & Tuning Variables ---
+BOT_SCRIPT="/usr/local/bin/kabuti-autoscript-bot.py"
+BOT_CONF="$DB_DIR/telegram.conf"
+BOT_SERVICE_FILE="/etc/systemd/system/kabuti-autoscript-bot.service"
+FAIL2BAN_JAIL_FILE="/etc/fail2ban/jail.d/kabuti-autoscript.local"
+SYSCTL_BBR_FILE="/etc/sysctl.d/99-kabuti-bbr.conf"
+LIMITS_CONF_FILE="/etc/security/limits.d/99-kabuti-autoscript.conf"
 
 # --- ZiVPN Variables ---
 ZIVPN_DIR="/etc/zivpn"
@@ -3040,6 +3050,30 @@ install_ssl_tunnel() {
         fi
     fi
 
+    if systemctl is-active --quiet caddy 2>/dev/null || command -v caddy &>/dev/null; then
+        echo -e "\n${C_RED}⚠️ Caddy detected on this VPS!${C_RESET}"
+        echo -e "${C_YELLOW}Installing HAProxy Edge Stack will conflict with Caddy on ports 80/443.${C_RESET}"
+        echo -e "${C_DIM}Tip: Use Protocol Manager → [16] Caddy/Nginx Integration instead to keep Caddy & 3X-UI untouched.${C_RESET}"
+        read -p "👉 Still proceed and replace ports 80/443? (y/n): " caddy_confirm
+        if [[ "$caddy_confirm" != "y" && "$caddy_confirm" != "Y" ]]; then
+            echo -e "${C_GREEN}✅ Cancelled — Caddy left untouched.${C_RESET}"
+            return
+        fi
+    fi
+
+    local extra_sites
+    extra_sites=$(find /etc/nginx/sites-enabled -maxdepth 1 -type l ! -name 'default' 2>/dev/null | head -n 5)
+    if [[ -n "$extra_sites" ]]; then
+        echo -e "\n${C_YELLOW}⚠️ Additional Nginx enabled site(s) detected:${C_RESET}"
+        echo "$extra_sites"
+        echo -e "${C_DIM}Tip: Use Protocol Manager → [16] Caddy/Nginx Integration to coexist cleanly.${C_RESET}"
+        read -p "👉 Continue anyway? (y/n): " nginx_extra_confirm
+        if [[ "$nginx_extra_confirm" != "y" && "$nginx_extra_confirm" != "Y" ]]; then
+            echo -e "${C_GREEN}✅ Cancelled — existing Nginx sites left untouched.${C_RESET}"
+            return
+        fi
+    fi
+
     mkdir -p "$DB_DIR" "$SSL_CERT_DIR"
 
     ensure_edge_stack_packages || return
@@ -4258,6 +4292,8 @@ protocol_menu() {
         printf "     ${C_CHOICE}[11]${C_RESET} %-45s %s\n" "🌐 Install/Manage Internal Nginx (8880/8443)" "$nginx_status"
         printf "     ${C_CHOICE}[14]${C_RESET} %-45s %s\n" "🛡️ Install ZiVPN (UDP 5667)" "$zivpn_status"
         printf "     ${C_CHOICE}[15]${C_RESET} %-45s\n" "🗑️ Uninstall ZiVPN"
+        printf "     ${C_CHOICE}[16]${C_RESET} %-45s\n" "🧩 Caddy / Existing Nginx Generator (3X-UI)"
+        printf "     ${C_CHOICE}[17]${C_RESET} %-45s\n" "⚙️ Configure Kabuti Proxy & /healthz"
         
         echo -e "     ${C_ACCENT}--- 💻 MANAGEMENT PANELS ---${C_RESET}"
         printf "     ${C_CHOICE}[12]${C_RESET} %-45s %s\n" "💻 Install X-UI / 3X-UI Panel" "$xui_status"
@@ -4279,6 +4315,8 @@ protocol_menu() {
             11) nginx_proxy_menu ;;
             12) install_panel_menu; press_enter ;; 13) uninstall_xui_panel; press_enter ;;
             14) install_zivpn; press_enter ;; 15) uninstall_zivpn; press_enter ;;
+            16) reverse_proxy_integration_menu; press_enter ;;
+            17) manage_kabuti_proxy; press_enter ;;
             0) return ;;
             *) invalid_option ;;
         esac
@@ -4345,6 +4383,7 @@ install_web_panel() {
 PANEL_USER="$panel_user"
 PANEL_PASS_HASH='$panel_pass_hash'
 PANEL_SECRET="$panel_secret"
+PANEL_BIND="0.0.0.0"
 PANEL_NAME="Kabuti Autoscript"
 PANEL_LOGO="🛡️"
 PEOF
@@ -4491,14 +4530,18 @@ change_panel_credentials() {
     fi
     new_secret=$(echo "$new_secret" | sed 's/^\///')
     
-    local new_hash existing_name existing_logo
+    local new_hash existing_name existing_logo existing_bind existing_api_hash
     existing_name="${PANEL_NAME:-Kabuti Autoscript}"
     existing_logo="${PANEL_LOGO:-🛡️}"
+    existing_bind="${PANEL_BIND:-0.0.0.0}"
+    existing_api_hash="${PANEL_API_KEY_HASH:-}"
     new_hash=$(python3 -c 'import hashlib,secrets,sys; p=sys.argv[1]; s=secrets.token_hex(16); print(f"scrypt${s}${hashlib.scrypt(p.encode(), salt=s.encode(), n=16384, r=8, p=1).hex()}")' "$new_pass")
     
     cat > "$PANEL_CONF" <<-PEOF
 PANEL_USER="$new_user"
 PANEL_PASS_HASH='$new_hash'
+PANEL_API_KEY_HASH='$existing_api_hash'
+PANEL_BIND="$existing_bind"
 PANEL_SECRET="$new_secret"
 PANEL_NAME="$existing_name"
 PANEL_LOGO="$existing_logo"
@@ -4510,6 +4553,59 @@ PEOF
     echo -e "  ${C_CYAN}👤 Username:${C_RESET}    ${C_YELLOW}$new_user${C_RESET}"
     echo -e "  ${C_CYAN}🔑 Password:${C_RESET}    ${C_YELLOW}$new_pass${C_RESET}"
     echo -e "  ${C_CYAN}🔐 Secret Path:${C_RESET}  ${C_YELLOW}/$new_secret${C_RESET}"
+}
+
+generate_panel_api_key_cli() {
+    if [ ! -f "$PANEL_CONF" ]; then
+        echo -e "\n${C_YELLOW}ℹ️ Web Panel is not installed.${C_RESET}"
+        return 1
+    fi
+    local raw_key key_hash
+    raw_key=$(python3 -c 'import secrets; print("kbt_" + secrets.token_hex(24))')
+    key_hash=$(python3 -c 'import hashlib,secrets,sys; p=sys.argv[1]; s=secrets.token_hex(16); print(f"scrypt${s}${hashlib.scrypt(p.encode(), salt=s.encode(), n=16384, r=8, p=1).hex()}")' "$raw_key")
+    source "$PANEL_CONF"
+    cat > "$PANEL_CONF" <<-PEOF
+PANEL_USER="${PANEL_USER:-}"
+PANEL_PASS_HASH='${PANEL_PASS_HASH:-}'
+PANEL_API_KEY_HASH='$key_hash'
+PANEL_BIND="${PANEL_BIND:-0.0.0.0}"
+PANEL_SECRET="${PANEL_SECRET:-}"
+PANEL_NAME="${PANEL_NAME:-Kabuti Autoscript}"
+PANEL_LOGO="${PANEL_LOGO:-🛡️}"
+PEOF
+    chmod 600 "$PANEL_CONF"
+    systemctl restart kabuti-autoscript-panel &>/dev/null || true
+    GENERATED_API_KEY="$raw_key"
+    echo -e "\n${C_GREEN}✅ REST API Key generated (stored securely as scrypt hash):${C_RESET}"
+    echo -e "   ${C_YELLOW}${raw_key}${C_RESET}"
+    echo -e "${C_DIM}Copy it now — it will not be shown again.${C_RESET}"
+}
+
+toggle_panel_bind_localhost() {
+    if [ ! -f "$PANEL_CONF" ]; then
+        echo -e "\n${C_YELLOW}ℹ️ Web Panel is not installed.${C_RESET}"
+        return 1
+    fi
+    source "$PANEL_CONF"
+    local new_bind="127.0.0.1"
+    if [[ "${PANEL_BIND:-0.0.0.0}" == "127.0.0.1" ]]; then
+        new_bind="0.0.0.0"
+    fi
+    cat > "$PANEL_CONF" <<-PEOF
+PANEL_USER="${PANEL_USER:-}"
+PANEL_PASS_HASH='${PANEL_PASS_HASH:-}'
+PANEL_API_KEY_HASH='${PANEL_API_KEY_HASH:-}'
+PANEL_BIND="$new_bind"
+PANEL_SECRET="${PANEL_SECRET:-}"
+PANEL_NAME="${PANEL_NAME:-Kabuti Autoscript}"
+PANEL_LOGO="${PANEL_LOGO:-🛡️}"
+PEOF
+    chmod 600 "$PANEL_CONF"
+    systemctl restart kabuti-autoscript-panel &>/dev/null || true
+    echo -e "\n${C_GREEN}✅ Panel bind updated to ${C_YELLOW}${new_bind}:${PANEL_PORT}${C_RESET}"
+    if [[ "$new_bind" == "127.0.0.1" ]]; then
+        echo -e "${C_DIM}Safe for Caddy / Nginx reverse proxy mode (not exposed publicly).${C_RESET}"
+    fi
 }
 
 web_panel_menu() {
@@ -4532,6 +4628,8 @@ web_panel_menu() {
         printf "  ${C_GREEN}[ 3]${C_RESET} %-35s\n" "🔑 Show Panel Credentials"
         printf "  ${C_GREEN}[ 4]${C_RESET} %-35s\n" "🔄 Change Panel Credentials"
         printf "  ${C_GREEN}[ 5]${C_RESET} %-35s\n" "🔃 Restart Panel Service"
+        printf "  ${C_GREEN}[ 6]${C_RESET} %-35s\n" "🔐 Generate / Rotate REST API Key"
+        printf "  ${C_GREEN}[ 7]${C_RESET} %-35s\n" "🛡️  Toggle Localhost Bind (127.0.0.1)"
         echo -e "\n  ${C_RED}[ 0]${C_RESET} ↩️  Back to Main Menu"
         echo
         
@@ -4556,6 +4654,8 @@ web_panel_menu() {
                 fi
                 press_enter
                 ;;
+            6) generate_panel_api_key_cli; press_enter ;;
+            7) toggle_panel_bind_localhost; press_enter ;;
             0) return ;;
             *) invalid_option ;;
         esac
@@ -4627,6 +4727,10 @@ uninstall_script() {
     uninstall_kabuti_proxy
     uninstall_zivpn
     uninstall_web_panel
+    systemctl stop kabuti-autoscript-bot &>/dev/null || true
+    systemctl disable kabuti-autoscript-bot &>/dev/null || true
+    rm -f "$BOT_SERVICE_FILE" "$BOT_SCRIPT" "$BOT_CONF"
+    rm -f "$FAIL2BAN_JAIL_FILE" "$SYSCTL_BBR_FILE" "$LIMITS_CONF_FILE"
     delete_dns_record
     
     echo -e "\n${C_BLUE}🔄 Reloading systemd daemon...${C_RESET}"
@@ -4923,6 +5027,16 @@ generate_client_config() {
     echo -e "   • Host: $host_domain"
     echo -e "   • Port: 22"
     echo -e "   • payload: (Standard SSH)"
+
+    # 1b. Kabuti Proxy
+    if systemctl is-active --quiet kabutiproxy; then
+        local kp_ports="8080"
+        [ -f "$KABUTIPROXY_CONFIG_FILE" ] && source "$KABUTIPROXY_CONFIG_FILE" && kp_ports="${PORTS:-8080}"
+        echo -e "\n🔹 ${C_BOLD}Kabuti Proxy (WS / HTTP Injector / Dark Tunnel)${C_RESET}:"
+        echo -e "   • Host: $host_domain"
+        echo -e "   • Port(s): $kp_ports"
+        echo -e "   • Payload: GET / HTTP/1.1[crlf]Host: $host_domain[crlf]Upgrade: websocket[crlf]x-kabuti-backend-port: 22[crlf][crlf]"
+    fi
 
     # 2. HAProxy edge stack
     if systemctl is-active --quiet haproxy; then
@@ -5364,6 +5478,531 @@ system_health_diagnostics() {
     echo -e "   Total: ${C_WHITE}${total_u}${C_RESET} | Expiring ≤3d: ${C_YELLOW}${soon_u}${C_RESET} | Expired: ${C_RED}${exp_u}${C_RESET} | BW-Locked: ${C_YELLOW}${locked_u}${C_RESET}"
 }
 
+manage_kabuti_proxy() {
+    clear; show_banner
+    echo -e "${C_BOLD}${C_PURPLE}--- ⚙️ Kabuti Proxy Settings & Live /healthz ---${C_RESET}\n"
+    if [ ! -f "$KABUTIPROXY_BINARY" ]; then
+        echo -e "${C_YELLOW}ℹ️ Kabuti Proxy is not installed yet. Use Protocol Manager → [9].${C_RESET}"
+        return
+    fi
+
+    local PORTS="8080" BIND_HOST="::" DEFAULT_PORT="22" ALLOWED_PORTS="" IDLE_TIMEOUT="30m" MAX_CONNS="4096" SIMPLE_101="false" INSTALLED_VERSION="v1.1.0"
+    if [ -f "$KABUTIPROXY_CONFIG_FILE" ]; then
+        source "$KABUTIPROXY_CONFIG_FILE"
+    fi
+
+    echo -e "${C_CYAN}Current Settings:${C_RESET}"
+    echo -e "   Ports: $PORTS | Host: $BIND_HOST | Default backend: $DEFAULT_PORT"
+    echo -e "   Allowed ports: ${ALLOWED_PORTS:-any (loopback only)} | Idle: $IDLE_TIMEOUT | Max conns: $MAX_CONNS | Simple-101: $SIMPLE_101"
+
+    local first_port
+    first_port=$(echo "$PORTS" | tr ',' ' ' | awk '{print $1}')
+    local hz
+    hz=$(curl -fsS --max-time 2 "http://127.0.0.1:${first_port}/healthz" 2>/dev/null || true)
+    if [[ -n "$hz" ]]; then
+        echo -e "   Live /healthz (:${first_port}): ${C_GREEN}${hz}${C_RESET}\n"
+    else
+        echo -e "   Live /healthz (:${first_port}): ${C_YELLOW}Unreachable${C_RESET}\n"
+    fi
+
+    read -r -p "👉 Ports (comma/space) [$PORTS]: " new_ports; PORTS="${new_ports:-$PORTS}"
+    read -r -p "👉 Bind host (:: or 127.0.0.1) [$BIND_HOST]: " new_host; BIND_HOST="${new_host:-$BIND_HOST}"
+    read -r -p "👉 Default backend port [$DEFAULT_PORT]: " new_dp; DEFAULT_PORT="${new_dp:-$DEFAULT_PORT}"
+    read -r -p "👉 Allowed ports (empty=any loopback) [$ALLOWED_PORTS]: " new_ap; ALLOWED_PORTS="${new_ap:-$ALLOWED_PORTS}"
+    read -r -p "👉 Idle timeout (e.g. 30m) [$IDLE_TIMEOUT]: " new_it; IDLE_TIMEOUT="${new_it:-$IDLE_TIMEOUT}"
+    read -r -p "👉 Max connections [$MAX_CONNS]: " new_mc; MAX_CONNS="${new_mc:-$MAX_CONNS}"
+    read -r -p "👉 Simple 101 mode? (true/false) [$SIMPLE_101]: " new_s101; SIMPLE_101="${new_s101:-$SIMPLE_101}"
+
+    local extra_args="--host $BIND_HOST --default-port $DEFAULT_PORT --idle-timeout $IDLE_TIMEOUT --max-conns $MAX_CONNS"
+    [[ -n "$ALLOWED_PORTS" ]] && extra_args="$extra_args --allowed-ports $ALLOWED_PORTS"
+    [[ "$SIMPLE_101" == "true" ]] && extra_args="$extra_args --simple-101"
+
+    cat > "$KABUTIPROXY_SERVICE_FILE" <<EOF
+[Unit]
+Description=Kabuti Proxy ($INSTALLED_VERSION)
+After=network.target
+
+[Service]
+User=root
+Type=simple
+ExecStart=$KABUTIPROXY_BINARY $extra_args -p $PORTS
+Restart=always
+RestartSec=2s
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat > "$KABUTIPROXY_CONFIG_FILE" <<EOF
+PORTS="$PORTS"
+BIND_HOST="$BIND_HOST"
+DEFAULT_PORT="$DEFAULT_PORT"
+ALLOWED_PORTS="$ALLOWED_PORTS"
+IDLE_TIMEOUT="$IDLE_TIMEOUT"
+MAX_CONNS="$MAX_CONNS"
+SIMPLE_101="$SIMPLE_101"
+INSTALLED_VERSION="$INSTALLED_VERSION"
+EOF
+
+    systemctl daemon-reload
+    systemctl restart kabutiproxy.service
+    sleep 1
+    if systemctl is-active --quiet kabutiproxy; then
+        echo -e "\n${C_GREEN}✅ Kabuti Proxy updated and restarted successfully.${C_RESET}"
+    else
+        echo -e "\n${C_RED}❌ Failed to restart Kabuti Proxy. Logs:${C_RESET}"
+        journalctl -u kabutiproxy.service -n 15 --no-pager
+    fi
+}
+
+reverse_proxy_integration_menu() {
+    clear; show_banner
+    echo -e "${C_BOLD}${C_PURPLE}--- 🧩 Caddy / Existing Nginx Integration (3X-UI Friendly) ---${C_RESET}"
+    echo -e "${C_DIM}Use this when Caddy or Nginx already owns ports 80/443 on your VPS.${C_RESET}\n"
+
+    read -r -p "👉 Your domain (e.g. vpn.rayoo.uk): " rp_domain
+    [[ -z "$rp_domain" ]] && { echo -e "${C_RED}❌ Domain required.${C_RESET}"; return; }
+    read -r -p "👉 Kabuti Proxy local port [8080]: " rp_proxy_port; rp_proxy_port="${rp_proxy_port:-8080}"
+    read -r -p "👉 Kabuti Proxy WS path [/ssh-ws]: " rp_ssh_path; rp_ssh_path="${rp_ssh_path:-/ssh-ws}"
+    read -r -p "👉 Optional 3X-UI/V2Ray WS path (Enter to skip, e.g. /v2ray-ws): " rp_v2_path
+    local rp_v2_port=""
+    if [[ -n "$rp_v2_path" ]]; then
+        read -r -p "👉 3X-UI/V2Ray local backend port [10000]: " rp_v2_port; rp_v2_port="${rp_v2_port:-10000}"
+    fi
+    local rp_secret="panel_secret"
+    if [ -f "$PANEL_CONF" ]; then
+        source "$PANEL_CONF"
+        [[ -n "${PANEL_SECRET:-}" ]] && rp_secret="$PANEL_SECRET"
+    fi
+
+    echo -e "\n${C_CYAN}[1] Caddyfile snippet (auto-HTTPS):${C_RESET}"
+    echo -e "${C_YELLOW}────────────────────────────────────────────${C_RESET}"
+    cat <<EOF
+${rp_domain} {
+    handle ${rp_ssh_path}* {
+        reverse_proxy 127.0.0.1:${rp_proxy_port}
+    }
+EOF
+    if [[ -n "$rp_v2_path" ]]; then
+        cat <<EOF
+    handle ${rp_v2_path}* {
+        reverse_proxy 127.0.0.1:${rp_v2_port}
+    }
+EOF
+    fi
+    cat <<EOF
+    handle /${rp_secret}* {
+        reverse_proxy 127.0.0.1:${PANEL_PORT}
+    }
+}
+EOF
+    echo -e "${C_YELLOW}────────────────────────────────────────────${C_RESET}"
+
+    echo -e "\n${C_CYAN}[2] Existing Nginx snippet (add inside your server { } block — never overwrites default):${C_RESET}"
+    echo -e "${C_YELLOW}────────────────────────────────────────────${C_RESET}"
+    cat <<EOF
+location ${rp_ssh_path} {
+    proxy_pass http://127.0.0.1:${rp_proxy_port};
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade \$http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host \$host;
+    proxy_read_timeout 1d;
+    proxy_buffering off;
+}
+EOF
+    if [[ -n "$rp_v2_path" ]]; then
+        cat <<EOF
+location ${rp_v2_path} {
+    proxy_pass http://127.0.0.1:${rp_v2_port};
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade \$http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host \$host;
+    proxy_read_timeout 1d;
+    proxy_buffering off;
+}
+EOF
+    fi
+    cat <<EOF
+location /${rp_secret} {
+    proxy_pass http://127.0.0.1:${PANEL_PORT};
+    proxy_set_header Host \$host;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto \$scheme;
+}
+EOF
+    echo -e "${C_YELLOW}────────────────────────────────────────────${C_RESET}"
+    echo -e "${C_DIM}Tip: Set Kabuti Proxy bind host to 127.0.0.1 (Protocol Manager → [17]) and Panel bind to 127.0.0.1 (Main Menu → [21] → [7]).${C_RESET}"
+}
+
+live_sessions_menu() {
+    clear; show_banner
+    echo -e "${C_BOLD}${C_PURPLE}--- 🟢 Live Active SSH Sessions ---${C_RESET}\n"
+    if [ ! -s "$DB_FILE" ]; then
+        echo -e "${C_YELLOW}ℹ️ No managed users in $DB_FILE.${C_RESET}"
+        return
+    fi
+    local sessions_out
+    sessions_out=$(python3 - <<'PYEOF'
+import os, re, subprocess
+db = "/etc/kabuti-autoscript/users.db"
+managed = set()
+with open(db) as f:
+    for line in f:
+        line = line.strip()
+        if line and not line.startswith("#"):
+            managed.add(line.split(":", 1)[0])
+who_map = {}
+w = subprocess.run(["who", "-u"], capture_output=True, text=True)
+for line in w.stdout.splitlines():
+    parts = line.split()
+    if len(parts) >= 6:
+        pid = next((int(tok) for tok in parts[4:] if tok.isdigit() and len(tok) <= 7), None)
+        m = re.search(r'\(([^)]+)\)', line)
+        if pid:
+            who_map[pid] = (parts[1], f"{parts[2]} {parts[3]}", m.group(1) if m else "")
+p = subprocess.run(["ps", "-C", "sshd,sshd-session", "-o", "pid=,user=,args="], capture_output=True, text=True)
+found = 0
+for line in p.stdout.splitlines():
+    parts = line.strip().split(None, 2)
+    if len(parts) < 2 or not parts[0].isdigit():
+        continue
+    pid, u = int(parts[0]), parts[1]
+    args = parts[2] if len(parts) > 2 else ""
+    if u not in managed or "[priv]" in args:
+        continue
+    tty, started, ip = who_map.get(pid, ("tunnel", "-", "-"))
+    print(f"{pid:8d} | {u:<18s} | {tty:<8s} | {ip:<20s} | {started}")
+    found += 1
+if not found:
+    print("NONE")
+PYEOF
+    )
+    if [[ "$sessions_out" == "NONE" || -z "$sessions_out" ]]; then
+        echo -e "${C_DIM}No active SSH sessions right now.${C_RESET}"
+        return
+    fi
+    echo -e "${C_CYAN}     PID | USER               | TTY      | CLIENT IP            | STARTED${C_RESET}"
+    echo -e "${C_DIM}---------------------------------------------------------------------------${C_RESET}"
+    echo "$sessions_out"
+    echo
+    read -r -p "👉 Enter PID or username to kick (or Enter to return): " target
+    [[ -z "$target" ]] && return
+    if [[ "$target" =~ ^[0-9]+$ ]]; then
+        if kill -9 "$target" 2>/dev/null; then
+            echo -e "${C_GREEN}✅ Killed session PID $target.${C_RESET}"
+        else
+            echo -e "${C_RED}❌ Could not kill PID $target.${C_RESET}"
+        fi
+    elif db_has_user "$target"; then
+        pkill -9 -u "$target" 2>/dev/null || true
+        echo -e "${C_GREEN}✅ Kicked all sessions for '$target' (account remains unlocked).${C_RESET}"
+    else
+        echo -e "${C_RED}❌ '$target' is not a managed user or valid PID.${C_RESET}"
+    fi
+}
+
+fail2ban_menu() {
+    while true; do
+        clear; show_banner
+        echo -e "${C_BOLD}${C_PURPLE}--- 🛑 Fail2Ban SSH Brute-Force Guard ---${C_RESET}\n"
+        if systemctl is-active --quiet fail2ban 2>/dev/null; then
+            echo -e "  Status: ${C_GREEN}🟢 Active${C_RESET}\n"
+        else
+            echo -e "  Status: ${C_GRAY}⚪ Inactive / Not Installed${C_RESET}\n"
+        fi
+        printf "  ${C_GREEN}[ 1]${C_RESET} Install / Enable SSH Protection\n"
+        printf "  ${C_GREEN}[ 2]${C_RESET} Show Banned IPs (sshd)\n"
+        printf "  ${C_GREEN}[ 3]${C_RESET} Unban an IP\n"
+        printf "  ${C_RED}[ 4]${C_RESET} Disable Fail2Ban\n"
+        printf "  ${C_WARN}[ 0]${C_RESET} Return\n\n"
+        read -r -p "👉 Choice: " f_choice
+        case $f_choice in
+            1)
+                ff_pkg_install fail2ban || { echo -e "${C_RED}❌ Failed to install fail2ban.${C_RESET}"; press_enter; continue; }
+                mkdir -p /etc/fail2ban/jail.d
+                cat > "$FAIL2BAN_JAIL_FILE" <<EOF
+[sshd]
+enabled = true
+maxretry = 5
+findtime = 10m
+bantime = 1h
+EOF
+                systemctl enable fail2ban &>/dev/null
+                systemctl restart fail2ban &>/dev/null
+                echo -e "${C_GREEN}✅ Fail2Ban enabled for SSH (5 fails / 10m → 1h ban).${C_RESET}"
+                press_enter
+                ;;
+            2)
+                if command -v fail2ban-client &>/dev/null; then
+                    fail2ban-client status sshd 2>/dev/null || echo -e "${C_YELLOW}sshd jail not active.${C_RESET}"
+                else
+                    echo -e "${C_YELLOW}Fail2Ban not installed.${C_RESET}"
+                fi
+                press_enter
+                ;;
+            3)
+                read -r -p "👉 IP to unban: " ub_ip
+                if [[ -n "$ub_ip" ]] && command -v fail2ban-client &>/dev/null; then
+                    fail2ban-client set sshd unbanip "$ub_ip"
+                fi
+                press_enter
+                ;;
+            4)
+                systemctl stop fail2ban &>/dev/null || true
+                systemctl disable fail2ban &>/dev/null || true
+                rm -f "$FAIL2BAN_JAIL_FILE"
+                echo -e "${C_GREEN}✅ Fail2Ban disabled.${C_RESET}"
+                press_enter
+                ;;
+            0) return ;;
+            *) invalid_option ;;
+        esac
+    done
+}
+
+network_tuning_menu() {
+    clear; show_banner
+    echo -e "${C_BOLD}${C_PURPLE}--- 🚀 TCP BBR & Network Performance Tuner ---${C_RESET}\n"
+    local cur_cc avail_cc cur_nofile
+    cur_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
+    avail_cc=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo "unknown")
+    cur_nofile=$(ulimit -n 2>/dev/null || echo "unknown")
+    echo -e "   Current congestion control: ${C_YELLOW}${cur_cc}${C_RESET}"
+    echo -e "   Available algorithms:       ${C_CYAN}${avail_cc}${C_RESET}"
+    echo -e "   Current open files limit:   ${C_CYAN}${cur_nofile}${C_RESET}\n"
+    printf "  ${C_GREEN}[ 1]${C_RESET} Enable TCP BBR + High Concurrency Limits\n"
+    printf "  ${C_RED}[ 2]${C_RESET} Revert Tuning Config\n"
+    printf "  ${C_WARN}[ 0]${C_RESET} Return\n\n"
+    read -r -p "👉 Choice: " nt_choice
+    case $nt_choice in
+        1)
+            modprobe tcp_bbr 2>/dev/null || true
+            cat > "$SYSCTL_BBR_FILE" <<EOF
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_fastopen = 3
+fs.file-max = 2097152
+EOF
+            cat > "$LIMITS_CONF_FILE" <<EOF
+* soft nofile 65535
+* hard nofile 65535
+root soft nofile 65535
+root hard nofile 65535
+EOF
+            sysctl --system >/dev/null 2>&1 || sysctl -p "$SYSCTL_BBR_FILE" >/dev/null 2>&1 || true
+            echo -e "${C_GREEN}✅ Applied. Active algorithm: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)${C_RESET}"
+            ;;
+        2)
+            rm -f "$SYSCTL_BBR_FILE" "$LIMITS_CONF_FILE"
+            sysctl --system >/dev/null 2>&1 || true
+            echo -e "${C_GREEN}✅ Reverted Kabuti network tuning configs.${C_RESET}"
+            ;;
+        *) return ;;
+    esac
+}
+
+safe_updater_menu() {
+    clear; show_banner
+    echo -e "${C_BOLD}${C_PURPLE}--- ⬆️ Safe Self-Updater & Rollback (v${APP_VERSION}) ---${C_RESET}\n"
+    printf "  ${C_GREEN}[ 1]${C_RESET} Update menu, panel & bot from GitHub (verified)\n"
+    printf "  ${C_YELLOW}[ 2]${C_RESET} Rollback to previous menu.bak\n"
+    printf "  ${C_WARN}[ 0]${C_RESET} Return\n\n"
+    read -r -p "👉 Choice: " up_choice
+    case $up_choice in
+        1)
+            local tmpd
+            tmpd=$(mktemp -d)
+            echo -e "${C_BLUE}📥 Downloading latest release into temp staging...${C_RESET}"
+            if ! curl -fsSL "$REPO_RAW_BASE/menu.sh" -o "$tmpd/menu.sh" \
+               || ! head -n 1 "$tmpd/menu.sh" | grep -q '^#!/bin/bash' \
+               || ! bash -n "$tmpd/menu.sh"; then
+                echo -e "${C_RED}❌ Download or syntax validation failed. Existing install untouched.${C_RESET}"
+                rm -rf "$tmpd"; return
+            fi
+            echo -e "${C_DIM}SHA-256 menu.sh: $(sha256sum "$tmpd/menu.sh" | awk '{print $1}')${C_RESET}"
+            local menu_bin
+            menu_bin=$(command -v menu || echo "/usr/local/bin/menu")
+            cp -f "$menu_bin" "${menu_bin}.bak" 2>/dev/null || true
+            install -m 0755 "$tmpd/menu.sh" "$menu_bin"
+
+            if [ -f "$PANEL_SCRIPT" ]; then
+                if curl -fsSL "$PANEL_REPO_BASE/panel.py" -o "$tmpd/panel.py" \
+                   && python3 -m py_compile "$tmpd/panel.py" 2>/dev/null \
+                   && curl -fsSL "$PANEL_REPO_BASE/index.html" -o "$tmpd/index.html"; then
+                    cp -f "$PANEL_SCRIPT" "${PANEL_SCRIPT}.bak" 2>/dev/null || true
+                    cp -f "$PANEL_HTML_FILE" "${PANEL_HTML_FILE}.bak" 2>/dev/null || true
+                    install -m 0755 "$tmpd/panel.py" "$PANEL_SCRIPT"
+                    install -m 0644 "$tmpd/index.html" "$PANEL_HTML_FILE"
+                    systemctl restart kabuti-autoscript-panel &>/dev/null || true
+                    echo -e "${C_GREEN}✅ Web Panel updated & restarted.${C_RESET}"
+                fi
+            fi
+            if [ -f "$BOT_SCRIPT" ]; then
+                if curl -fsSL "$BOT_REPO_BASE/kabuti_bot.py" -o "$tmpd/kabuti_bot.py" \
+                   && python3 -m py_compile "$tmpd/kabuti_bot.py" 2>/dev/null; then
+                    cp -f "$BOT_SCRIPT" "${BOT_SCRIPT}.bak" 2>/dev/null || true
+                    install -m 0755 "$tmpd/kabuti_bot.py" "$BOT_SCRIPT"
+                    systemctl restart kabuti-autoscript-bot &>/dev/null || true
+                    echo -e "${C_GREEN}✅ Telegram Bot updated & restarted.${C_RESET}"
+                fi
+            fi
+            rm -rf "$tmpd"
+            echo -e "${C_GREEN}✅ Update complete! Type 'menu' to launch the new version.${C_RESET}"
+            ;;
+        2)
+            local menu_bin
+            menu_bin=$(command -v menu || echo "/usr/local/bin/menu")
+            if [ -f "${menu_bin}.bak" ]; then
+                install -m 0755 "${menu_bin}.bak" "$menu_bin"
+                echo -e "${C_GREEN}✅ Rolled back $menu_bin from backup.${C_RESET}"
+            else
+                echo -e "${C_YELLOW}No menu.bak found.${C_RESET}"
+            fi
+            if [ -f "${PANEL_SCRIPT}.bak" ]; then
+                install -m 0755 "${PANEL_SCRIPT}.bak" "$PANEL_SCRIPT"
+                [ -f "${PANEL_HTML_FILE}.bak" ] && install -m 0644 "${PANEL_HTML_FILE}.bak" "$PANEL_HTML_FILE"
+                systemctl restart kabuti-autoscript-panel &>/dev/null || true
+                echo -e "${C_GREEN}✅ Rolled back Web Panel.${C_RESET}"
+            fi
+            ;;
+        *) return ;;
+    esac
+}
+
+telegram_bot_menu() {
+    while true; do
+        clear; show_banner
+        echo -e "${C_BOLD}${C_PURPLE}--- 🤖 Telegram Bot & Auto-Backup Manager ---${C_RESET}\n"
+        if systemctl is-active --quiet kabuti-autoscript-bot 2>/dev/null; then
+            echo -e "  Status: ${C_GREEN}🟢 Running${C_RESET}\n"
+        elif [ -f "$BOT_SERVICE_FILE" ]; then
+            echo -e "  Status: ${C_RED}🔴 Stopped${C_RESET}\n"
+        else
+            echo -e "  Status: ${C_YELLOW}⚪ Not Installed${C_RESET}\n"
+        fi
+        printf "  ${C_GREEN}[ 1]${C_RESET} Install / Configure Telegram Bot\n"
+        printf "  ${C_GREEN}[ 2]${C_RESET} Restart Bot\n"
+        printf "  ${C_GREEN}[ 3]${C_RESET} View Bot Logs\n"
+        printf "  ${C_GREEN}[ 4]${C_RESET} Send Test Message to Admins\n"
+        printf "  ${C_RED}[ 5]${C_RESET} Uninstall Bot\n"
+        printf "  ${C_WARN}[ 0]${C_RESET} Return\n\n"
+        read -r -p "👉 Choice: " b_choice
+        case $b_choice in
+            1)
+                if [ ! -f "$PANEL_CONF" ]; then
+                    echo -e "${C_RED}❌ Install Web Panel first ([21]) — the bot uses its audited REST API.${C_RESET}"
+                    press_enter; continue
+                fi
+                read -r -p "👉 Telegram Bot Token (from @BotFather): " bot_tok
+                [[ -z "$bot_tok" ]] && { echo -e "${C_RED}❌ Token required.${C_RESET}"; press_enter; continue; }
+                read -r -p "👉 Admin Telegram User ID(s) (comma-separated): " bot_admins
+                [[ -z "$bot_admins" ]] && { echo -e "${C_RED}❌ Admin ID required.${C_RESET}"; press_enter; continue; }
+                read -r -p "👉 Enable daily backup sent to Telegram? (y/n) [y]: " bot_bkp
+                local daily_bkp="1"
+                [[ "$bot_bkp" == "n" || "$bot_bkp" == "N" ]] && daily_bkp="0"
+
+                mkdir -p "$DB_DIR"
+                if ! curl -fsSL "$BOT_REPO_BASE/kabuti_bot.py" -o "$BOT_SCRIPT"; then
+                    echo -e "${C_RED}❌ Failed to download kabuti_bot.py.${C_RESET}"
+                    press_enter; continue
+                fi
+                chmod +x "$BOT_SCRIPT"
+                GENERATED_API_KEY=""
+                generate_panel_api_key_cli
+                cat > "$BOT_CONF" <<EOF
+BOT_TOKEN="$bot_tok"
+ADMIN_IDS="$bot_admins"
+PANEL_URL="http://127.0.0.1:${PANEL_PORT}"
+PANEL_API_KEY="$GENERATED_API_KEY"
+ALERT_INTERVAL_SEC="300"
+DISK_ALERT_PCT="85"
+RAM_ALERT_PCT="90"
+DAILY_BACKUP="$daily_bkp"
+BACKUP_HOUR_UTC="3"
+EOF
+                chmod 600 "$BOT_CONF"
+                cat > "$BOT_SERVICE_FILE" <<EOF
+[Unit]
+Description=Kabuti Autoscript Telegram Bot
+After=network-online.target kabuti-autoscript-panel.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 $BOT_SCRIPT
+Restart=always
+RestartSec=5
+PrivateTmp=true
+UMask=0077
+MemoryHigh=48M
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target
+EOF
+                systemctl daemon-reload
+                systemctl enable kabuti-autoscript-bot &>/dev/null
+                systemctl restart kabuti-autoscript-bot &>/dev/null
+                sleep 1
+                if systemctl is-active --quiet kabuti-autoscript-bot; then
+                    echo -e "${C_GREEN}✅ Telegram Bot is running! Send /start to your bot.${C_RESET}"
+                else
+                    echo -e "${C_RED}❌ Bot failed to start. Check logs:${C_RESET}"
+                    journalctl -u kabuti-autoscript-bot -n 15 --no-pager
+                fi
+                press_enter
+                ;;
+            2)
+                systemctl restart kabuti-autoscript-bot &>/dev/null && echo -e "${C_GREEN}✅ Bot restarted.${C_RESET}" || echo -e "${C_RED}❌ Failed.${C_RESET}"
+                press_enter
+                ;;
+            3)
+                journalctl -u kabuti-autoscript-bot -n 25 --no-pager
+                press_enter
+                ;;
+            4)
+                if [ ! -f "$BOT_CONF" ]; then
+                    echo -e "${C_YELLOW}Bot not configured.${C_RESET}"
+                else
+                    python3 -c '
+import json, urllib.request, sys
+cfg = {}
+for l in open("/etc/kabuti-autoscript/telegram.conf"):
+    if "=" in l and not l.strip().startswith("#"):
+        k, v = l.split("=", 1); cfg[k.strip()] = v.strip().strip("\"").strip("\x27")
+for aid in cfg.get("ADMIN_IDS", "").replace(" ", "").split(","):
+    tok = cfg.get("BOT_TOKEN", "")
+    if aid and tok:
+        req = urllib.request.Request(
+            "https://api.telegram.org/bot" + tok + "/sendMessage",
+            data=json.dumps({"chat_id": int(aid), "text": "✅ Kabuti Autoscript Bot test OK!"}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        urllib.request.urlopen(req, timeout=10).read()
+        print("Sent to", aid)
+'
+                fi
+                press_enter
+                ;;
+            5)
+                systemctl stop kabuti-autoscript-bot &>/dev/null || true
+                systemctl disable kabuti-autoscript-bot &>/dev/null || true
+                rm -f "$BOT_SERVICE_FILE" "$BOT_SCRIPT" "$BOT_CONF"
+                systemctl daemon-reload
+                echo -e "${C_GREEN}✅ Telegram Bot uninstalled.${C_RESET}"
+                press_enter
+                ;;
+            0) return ;;
+            *) invalid_option ;;
+        esac
+    done
+}
+
 main_menu() {
     while true; do
         export UNINSTALL_MODE="interactive"
@@ -5389,6 +6028,9 @@ main_menu() {
         printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "17" "🔄 Auto-Reboot Task" "18" "💾 Backup User Data"
         printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "19" "📥 Restore User Data" "20" "🧹 Cleanup Expired Users"
         printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "21" "🌐 Web Control Panel" "22" "🩺 System Health Check"
+        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "23" "🟢 Live Sessions / Kick" "24" "🛑 Fail2Ban SSH Guard"
+        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "25" "🚀 TCP BBR Tuning" "26" "⬆️  Safe Updater / Rollback"
+        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "27" "🤖 Telegram Bot & Alerts"
 
         echo
         echo -e "   ${C_DANGER}═══════════════════[ ${C_BOLD}🔥 DANGER ZONE ${C_RESET}${C_DANGER}]═══════════════════${C_RESET}"
@@ -5423,6 +6065,11 @@ main_menu() {
             20) cleanup_expired; press_enter ;;
             21) web_panel_menu ;;
             22) system_health_diagnostics; press_enter ;;
+            23) live_sessions_menu; press_enter ;;
+            24) fail2ban_menu ;;
+            25) network_tuning_menu; press_enter ;;
+            26) safe_updater_menu; press_enter ;;
+            27) telegram_bot_menu ;;
             
             99) uninstall_script ;;
             0) exit 0 ;;

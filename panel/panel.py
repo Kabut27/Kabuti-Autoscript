@@ -20,7 +20,7 @@ from urllib.parse import urlparse, parse_qs
 from datetime import datetime, timedelta
 
 # --- CONSTANTS ---
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 STARTED_AT = time.time()
 DB_FILE = "/etc/kabuti-autoscript/users.db"
 RESELLERS_DB = "/etc/kabuti-autoscript/resellers.db"
@@ -28,8 +28,10 @@ BW_DIR = "/etc/kabuti-autoscript/bandwidth"
 PANEL_CONF = "/etc/kabuti-autoscript/panel.conf"
 PANEL_HTML = "/etc/kabuti-autoscript/panel/index.html"
 AUDIT_LOG = "/etc/kabuti-autoscript/audit.log"
+PROXY_CONF = "/etc/kabuti-autoscript/kabutiproxy_config.conf"
 FF_USERS_GROUP = "ffusers"
 PORT = int(os.environ.get("PANEL_PORT", "44380"))
+BIND_HOST = os.environ.get("PANEL_BIND", "").strip()
 MAX_JSON_BYTES = 1024 * 1024  # 1MB
 MAX_LOGO_BYTES = 2 * 1024 * 1024  # 2MB
 LOGIN_WINDOW_SEC = 60
@@ -424,7 +426,15 @@ def refresh_ssh_banner_config():
 
 # --- PANEL CREDS ---
 def get_panel_creds():
-    creds = {"PANEL_USER": "", "PANEL_PASS_HASH": "", "PANEL_SECRET": "", "PANEL_NAME": "Kabuti Autoscript", "PANEL_LOGO": "🛡️"}
+    creds = {
+        "PANEL_USER": "",
+        "PANEL_PASS_HASH": "",
+        "PANEL_API_KEY_HASH": "",
+        "PANEL_BIND": "0.0.0.0",
+        "PANEL_SECRET": "",
+        "PANEL_NAME": "Kabuti Autoscript",
+        "PANEL_LOGO": "🛡️",
+    }
     if os.path.exists(PANEL_CONF):
         with open(PANEL_CONF, "r") as f:
             for line in f:
@@ -442,11 +452,100 @@ def _save_panel_creds_dict(creds):
     with open(PANEL_CONF, "w") as f:
         for k, v in creds.items():
             val = str(v)
-            if k == "PANEL_PASS_HASH":
+            if k in ("PANEL_PASS_HASH", "PANEL_API_KEY_HASH"):
                 f.write(f"{k}='{val}'\n")
             else:
                 f.write(f"{k}={val}\n")
     _chmod_private(PANEL_CONF)
+
+def rotate_panel_api_key():
+    key = "kbt_" + secrets.token_hex(24)
+    creds = get_panel_creds()
+    creds["PANEL_API_KEY_HASH"] = hash_password(key)
+    _save_panel_creds_dict(creds)
+    return key
+
+def _extract_api_key(headers):
+    auth = headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return headers.get("X-API-Key", "").strip()
+
+def get_detailed_sessions(allowed_usernames=None):
+    """Return active SSH sessions with pid, username, tty, started, client_ip."""
+    managed = set(u["username"] for u in read_db())
+    if allowed_usernames is not None:
+        managed &= set(allowed_usernames)
+    if not managed:
+        return []
+    who_map = {}
+    code_w, out_w, _ = run_cmd(["who", "-u"], ignore_errors=True)
+    if code_w == 0 and out_w:
+        for line in out_w.splitlines():
+            parts = line.split()
+            if len(parts) >= 6:
+                u = parts[0]
+                tty = parts[1]
+                started = f"{parts[2]} {parts[3]}"
+                pid = None
+                for tok in parts[4:]:
+                    if tok.isdigit() and len(tok) <= 7:
+                        pid = int(tok)
+                        break
+                ip_match = re.search(r'\(([^)]+)\)', line)
+                ip = ip_match.group(1) if ip_match else ""
+                if pid:
+                    who_map[pid] = {"tty": tty, "started": started, "client_ip": ip}
+    sessions_list = []
+    code, out, _ = run_cmd(["ps", "-C", "sshd,sshd-session", "-o", "pid=,user=,args="], ignore_errors=True)
+    if code == 0 and out:
+        for line in out.splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) < 2 or not parts[0].isdigit():
+                continue
+            pid = int(parts[0])
+            user = parts[1]
+            args = parts[2] if len(parts) > 2 else ""
+            if user not in managed:
+                continue
+            if "[priv]" in args or "sshd:" not in args and "notty" not in args:
+                continue
+            # Avoid duplicating privileged monitor parent when session child exists
+            info = who_map.get(pid, {})
+            sessions_list.append({
+                "pid": pid,
+                "username": user,
+                "tty": info.get("tty", "tunnel"),
+                "started": info.get("started", ""),
+                "client_ip": info.get("client_ip", ""),
+            })
+    return sessions_list
+
+def get_proxy_health():
+    """Fetch live /healthz from configured local Kabuti Proxy port(s)."""
+    import urllib.request
+    ports = []
+    if os.path.exists(PROXY_CONF):
+        try:
+            with open(PROXY_CONF, "r") as f:
+                for line in f:
+                    if line.strip().startswith("PORTS="):
+                        val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                        for tok in re.split(r'[,\s]+', val):
+                            if tok.isdigit():
+                                ports.append(int(tok))
+        except Exception:
+            pass
+    if not ports:
+        return {"configured": False, "ports": [], "checks": []}
+    checks = []
+    for p in ports:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{p}/healthz", timeout=2) as r:
+                checks.append({"port": p, "ok": True, "data": json.loads(r.read().decode("utf-8"))})
+        except Exception as e:
+            checks.append({"port": p, "ok": False, "error": str(e)[:120]})
+    return {"configured": True, "ports": ports, "checks": checks}
 
 def write_panel_creds(user, pass_plain=None, secret=None, panel_name=None, panel_logo=None):
     creds = get_panel_creds()
@@ -478,7 +577,14 @@ def calculate_expire_date(days):
     return (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d")
 
 def check_session(headers):
-    """Returns session info dict or None if not authenticated."""
+    """Returns session info dict from Cookie or admin Bearer/X-API-Key, or None."""
+    api_key = _extract_api_key(headers)
+    if api_key:
+        creds = get_panel_creds()
+        key_hash = creds.get("PANEL_API_KEY_HASH", "")
+        if key_hash and verify_password(api_key, key_hash):
+            return {"username": creds.get("PANEL_USER") or "api", "role": "admin", "auth": "api_key"}
+        return None
     cleanup_sessions()
     if "Cookie" in headers:
         C = cookies.SimpleCookie(headers["Cookie"])
@@ -652,6 +758,15 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 if not self._require_admin(session):
                     return
                 self.send_json(200, {"events": read_audit_log(100)})
+            elif api_path == "/api/sessions":
+                allowed = None
+                if session.get("role") == "reseller":
+                    allowed = [u["username"] for u in read_db() if u.get("owner") == session["username"]]
+                self.send_json(200, {"sessions": get_detailed_sessions(allowed)})
+            elif api_path == "/api/proxy/health":
+                if not self._require_admin(session):
+                    return
+                self.send_json(200, get_proxy_health())
             elif api_path == "/api/protocols":
                 if not self._require_admin(session):
                     return
@@ -735,6 +850,17 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             if len(parts) < 5 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid user path"})
             self.handle_user_action(parts[3], "reset-bandwidth", session=session)
+        elif path.startswith("/api/users/") and path.endswith("/kick"):
+            parts = path.split("/")
+            if len(parts) < 5 or not parts[3]:
+                return self.send_json(400, {"error": "Invalid user path"})
+            self.handle_user_action(parts[3], "kick", body=body, session=session)
+        elif path == "/api/settings/api-key":
+            if not self._require_admin(session):
+                return
+            new_key = rotate_panel_api_key()
+            log_audit(session.get("username", ""), "api_key_rotate", ip=self._client_ip())
+            self.send_json(200, {"success": True, "api_key": new_key})
         elif path.startswith("/api/protocols/") and path.endswith("/restart"):
             if not self._require_admin(session):
                 return
@@ -1453,7 +1579,25 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                             f.write(format_db_line(u))
                         else:
                             f.write(line)
+            log_audit(session.get("username", ""), "user_renew", target=username, detail=f"days={days},exp={u['expire_date']}", ip=self._client_ip())
             self.send_json(200, {"success": True, "expire_date": u["expire_date"]})
+
+        elif action == "kick":
+            target_pid = body.get("pid") if body else None
+            if target_pid is not None:
+                try:
+                    pid_int = int(target_pid)
+                except (ValueError, TypeError):
+                    return self.send_json(400, {"error": "Invalid PID"})
+                user_sessions = get_detailed_sessions([username])
+                if not any(s["pid"] == pid_int for s in user_sessions):
+                    return self.send_json(404, {"error": "Session PID not found for user"})
+                run_cmd(["kill", "-9", str(pid_int)], ignore_errors=True)
+                log_audit(session.get("username", ""), "user_kick_pid", target=username, detail=f"pid={pid_int}", ip=self._client_ip())
+                return self.send_json(200, {"success": True, "kicked": [pid_int]})
+            run_cmd(["pkill", "-9", "-u", username], ignore_errors=True)
+            log_audit(session.get("username", ""), "user_kick", target=username, ip=self._client_ip())
+            self.send_json(200, {"success": True})
             
         elif action == "reset-bandwidth":
             os.makedirs(BW_DIR, exist_ok=True)
@@ -1568,6 +1712,8 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             "secret": creds.get("PANEL_SECRET", ""),
             "panel_name": creds.get("PANEL_NAME", "Kabuti Autoscript"),
             "panel_logo": creds.get("PANEL_LOGO", "🛡️"),
+            "panel_bind": creds.get("PANEL_BIND", "0.0.0.0"),
+            "has_api_key": bool(creds.get("PANEL_API_KEY_HASH", "")),
             "has_custom_logo": os.path.exists("/etc/kabuti-autoscript/panel/logo.png") and creds.get("PANEL_LOGO") == "custom"
         })
 
@@ -1768,9 +1914,11 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
 
 def main():
     os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
-    server_address = ('0.0.0.0', PORT)
+    creds = get_panel_creds()
+    bind_host = BIND_HOST or creds.get("PANEL_BIND", "0.0.0.0") or "0.0.0.0"
+    server_address = (bind_host, PORT)
     httpd = ThreadingHTTPServer(server_address, PanelAPIHandler)
-    print(f"Starting server on port {PORT}...", flush=True)
+    print(f"Starting Kabuti Autoscript Panel v{APP_VERSION} on {bind_host}:{PORT}...", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

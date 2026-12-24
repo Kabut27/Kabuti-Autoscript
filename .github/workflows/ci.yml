@@ -24,8 +24,10 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
           shellcheck -S error install.sh menu.sh
 
-      - name: Python syntax check
-        run: python3 -m py_compile panel/panel.py
+      - name: Python syntax check and bot tests
+        run: |
+          python3 -m py_compile panel/panel.py bot/kabuti_bot.py bot/test_bot.py
+          PYTHONPATH=bot python3 -m unittest discover -s bot -v
 
       - name: Set up Go
         uses: actions/setup-go@v5
