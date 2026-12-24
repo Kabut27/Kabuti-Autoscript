@@ -16,10 +16,15 @@ Generate or rotate an API key via CLI (`menu → [21] → [6]`) or Web Panel (`S
 | :--- | :--- | :--- |
 | `GET` | `/api/health` | Service health, version, uptime (no secrets) |
 | `GET` | `/api/branding` | Panel name and logo config |
+| `GET` | `/api/logo` | Serve custom panel logo image if uploaded |
+| `POST` | `/api/login` | Authenticate admin/reseller (`username`, `password`) and set session cookie |
+
+> **Secret Path Note:** When `PANEL_SECRET` is configured (e.g. `/ssh`), all `/api/*` endpoints are accessible both at `/api/*` and under `/{PANEL_SECRET}/api/*` (ideal behind Caddy/Nginx path routing).
 
 ## Authenticated Endpoints
 | Method | Path | Auth | Description |
 | :--- | :--- | :--- | :--- |
+| `POST` | `/api/logout` | Any | Invalidate active session cookie |
 | `GET` | `/api/me` | Any | Current user/role info |
 | `GET` | `/api/dashboard` | Any | Stats, RAM/Disk/CPU, expiry counts, services |
 | `GET` | `/api/users` | Any | List managed SSH users (includes `strikes`, `strike_until`, `strike_banned`) |
@@ -47,6 +52,15 @@ Generate or rotate an API key via CLI (`menu → [21] → [6]`) or Web Panel (`S
 | `GET` | `/api/strikes` | Admin | Strike config, active offenders, and latest 50 strike events |
 | `PUT` | `/api/strikes/config` | Admin | Update `{enabled, window_min, temp_lock_min, ban_threshold}` |
 | `GET` | `/api/audit` | Admin | Latest 100 audit events |
+| `GET` | `/api/resellers` | Admin | List reseller accounts (`quota` & `credits` types) |
+| `POST` | `/api/resellers` | Admin | Create reseller (`username`, `password`, `type`, `days`, `max_users`, `credits`) |
+| `PUT` | `/api/resellers/{username}` | Admin | Edit reseller (`password`, `days`, `max_users`, `add_credits`, `set_credits`) |
+| `POST` | `/api/resellers/{username}/toggle` | Admin | Enable/disable reseller and lock/unlock owned accounts |
+| `POST` | `/api/resellers/{username}/add-credits` | Admin | Top up reseller credits (`{"credits": 50}`) |
+| `DELETE` | `/api/resellers/{username}` | Admin | Delete reseller (optional `?delete_users=true` deletes owned users) |
+| `POST` | `/api/logo` | Admin | Upload custom PNG logo (max 2 MB) |
+| `DELETE` | `/api/logo` | Admin | Remove custom logo and revert to emoji/text branding |
+| `POST` | `/api/system/reboot` | Admin | Schedule immediate system reboot (`shutdown -r now`) |
 | `POST` | `/api/settings/api-key` | Admin | Generate/rotate REST API key (raw key returned once) |
 | `GET` | `/api/settings` | Admin | Panel branding, bind host, `has_api_key` |
 | `PUT` | `/api/settings` | Admin | Update credentials, secret path, branding |

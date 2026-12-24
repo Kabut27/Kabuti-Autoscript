@@ -21,7 +21,7 @@ TCPKeepAlive yes
 ClientAliveInterval 60
 ClientAliveCountMax 3
 AcceptEnv LANG LC_*
-Subsystem sftp /usr/lib/openssh/sftp-server
+Subsystem sftp internal-sftp
 UsePAM yes
 Banner /etc/bannerssh
 Include /etc/ssh/sshd_config.d/*.conf

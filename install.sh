@@ -7,7 +7,7 @@ if [[ $EUID -ne 0 ]]; then
    exit 1
 fi
 
-echo "Installing Kabuti Autoscript v1.0.0..."
+echo "Installing Kabuti Autoscript..."
 
 # URLs (raw GitHub)
 MENU_URL="https://raw.githubusercontent.com/Kabut27/Kabuti-Autoscript/main/menu.sh"
@@ -39,6 +39,11 @@ echo "Applying Kabuti Autoscript SSH configuration..."
 
 SSHD_CONFIG="/etc/ssh/sshd_config"
 BACKUP="/etc/ssh/sshd_config.backup.$(date +%F-%H%M%S)"
+
+# Ensure sshd include directory and default banner file exist before validation
+mkdir -p /etc/ssh/sshd_config.d
+touch /etc/bannerssh
+chmod 644 /etc/bannerssh
 
 # Backup current SSH config
 cp "$SSHD_CONFIG" "$BACKUP"
@@ -91,5 +96,5 @@ fi
 # Run Kabuti Autoscript setup
 bash /usr/local/bin/menu --install-setup
 
-echo "Installation complete!"
+echo "Installation complete! ($(/usr/local/bin/menu --version 2>/dev/null || echo 'Kabuti Autoscript'))"
 echo "Type 'menu' to start."

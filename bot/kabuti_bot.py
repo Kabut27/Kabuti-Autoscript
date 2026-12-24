@@ -744,7 +744,12 @@ def handle_wizard_text(chat_id, text, panel):
         )
 
     if step == "create_pass":
-        data["password"] = gen_password() if val.lower() == "auto" else val
+        if val.lower() == "auto":
+            data["password"] = gen_password()
+        else:
+            if ":" in val or any(c.isspace() for c in val) or len(val) < 1 or len(val) > 64:
+                return "❌ Password must be 1-64 chars without ':' or spaces. Try again or tap Auto Generate.", None
+            data["password"] = val
         set_state(chat_id, "create_days", data)
         return _wizard_days_view(data)
 
@@ -986,28 +991,28 @@ def handle_callback(data, chat_id, panel, tg=None):
     if data == "wz:autopass":
         st = get_state(chat_id)
         if not st:
-            return home_view()
+            return home_view(chat_id)
         st["data"]["password"] = gen_password()
         set_state(chat_id, "create_days", st["data"])
         return _wizard_days_view(st["data"])
     if data.startswith("wz:d:"):
         st = get_state(chat_id)
         if not st:
-            return home_view()
+            return home_view(chat_id)
         st["data"]["days"] = int(data.split(":")[2])
         set_state(chat_id, "create_conn", st["data"])
         return _wizard_conn_view(st["data"])
     if data.startswith("wz:c:"):
         st = get_state(chat_id)
         if not st:
-            return home_view()
+            return home_view(chat_id)
         st["data"]["conn_limit"] = int(data.split(":")[2])
         set_state(chat_id, "create_bw", st["data"])
         return _wizard_bw_view(st["data"])
     if data.startswith("wz:b:"):
         st = get_state(chat_id)
         if not st:
-            return home_view()
+            return home_view(chat_id)
         st["data"]["bandwidth_gb"] = float(data.split(":")[2])
         clear_state(chat_id)
         return _finish_wizard_create(panel, st["data"])
@@ -1403,13 +1408,19 @@ def alert_loop(cfg, panel, tg, stop_event):
             day_key = now_dt.strftime("%Y-%m-%d")
             if now_dt.hour == cfg["backup_hour"] and day_key != last_backup_day:
                 last_backup_day = day_key
+                archive = None
                 try:
                     archive = create_backup_archive()
                     for admin_id in cfg["admin_set"]:
                         tg.send_document(admin_id, archive, caption=f"Daily Kabuti Autoscript backup ({day_key})")
-                    os.remove(archive)
                 except Exception as e:
                     print(f"[bot] daily backup error: {e}", file=sys.stderr, flush=True)
+                finally:
+                    if archive:
+                        try:
+                            os.remove(archive)
+                        except OSError:
+                            pass
 
 
 def run_bot():
@@ -1434,8 +1445,11 @@ def run_bot():
                 msg = upd.get("message")
                 cb = upd.get("callback_query")
                 if cb:
-                    chat_id = cb["message"]["chat"]["id"]
-                    msg_id = cb["message"]["message_id"]
+                    cb_msg = cb.get("message")
+                    if not cb_msg or "chat" not in cb_msg:
+                        continue
+                    chat_id = cb_msg["chat"]["id"]
+                    msg_id = cb_msg["message_id"]
                     data = cb.get("data", "")
                     if not is_admin(cfg, chat_id):
                         continue

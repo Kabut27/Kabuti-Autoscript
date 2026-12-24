@@ -41,6 +41,7 @@ rm -f /usr/local/bin/kabuti-autoscript-limiter.sh \
       /usr/local/bin/kabuti-autoscript-bot.py \
       /usr/local/bin/kabuti-autoscript-bot.py.bak \
       /usr/local/bin/kabutiproxy \
+      /usr/local/bin/kabutiproxy.bak \
       /usr/local/bin/dnstt-server \
       /usr/local/bin/udpgw \
       /usr/local/bin/zivpn \
@@ -71,6 +72,10 @@ if [[ "$purge_ans" == "y" || "$purge_ans" == "Y" ]]; then
     elif command -v yum &>/dev/null; then
         yum remove -y haproxy nginx fail2ban vnstat at jq certbot python3-certbot-nginx || true
     fi
+fi
+
+if [[ -f /etc/ssh/sshd_config ]]; then
+    sed -i.bak -E 's|^[[:space:]]*Banner[[:space:]]+/etc/bannerssh[[:space:]]*$|# Banner /etc/bannerssh|' /etc/ssh/sshd_config 2>/dev/null || true
 fi
 
 if sshd -t 2>/dev/null; then

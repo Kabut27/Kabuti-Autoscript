@@ -17,6 +17,7 @@ jobs:
           bash -n install.sh
           bash -n uninstall.sh
           bash -n menu.sh
+          python3 -c 'import re,subprocess,tempfile; s=open("menu.sh").read(); [subprocess.run(["bash","-n"],input=m.group(1),text=True,check=True) for pat in [r"cat > \"\$LIMITER_SCRIPT\" << '\''EOF'\''\n(.*?)\nEOF\n", r"cat > \"\$TRIAL_CLEANUP_SCRIPT\" << '\''TREOF'\''\n(.*?)\nTREOF\n"] for m in [re.search(pat,s,re.S)] if m]'
           ./menu.sh --version
           ./menu.sh --help
 
@@ -25,9 +26,10 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
           shellcheck -S error install.sh uninstall.sh menu.sh
 
-      - name: Python syntax check and bot tests
+      - name: Python syntax check and unit tests
         run: |
-          python3 -m py_compile panel/panel.py bot/kabuti_bot.py bot/test_bot.py
+          python3 -m py_compile panel/panel.py panel/test_panel.py bot/kabuti_bot.py bot/test_bot.py
+          PYTHONPATH=panel python3 -m unittest discover -s panel -v
           PYTHONPATH=bot python3 -m unittest discover -s bot -v
 
       - name: Set up Go

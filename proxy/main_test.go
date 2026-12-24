@@ -267,3 +267,41 @@ func TestUpgradeWebsocketWithoutKey(t *testing.T) {
 		t.Fatalf("expected tunnel echo, got %q err=%v", string(buf[:n]), err)
 	}
 }
+
+func TestHalfOpenClientDrainAfterUpstreamCloses(t *testing.T) {
+	// Upstream closes immediately after accepting, while client never sends FIN.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	upPort := ln.Addr().(*net.TCPAddr).Port
+
+	// Use a long idleTimeout (30s) to verify the 5s half-close drain timer kicks in quickly.
+	addr, stopProxy := startTestProxy(t, config{defaultPort: upPort, idleTimeout: 30 * time.Second})
+	defer stopProxy()
+
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	start := time.Now()
+	_, _ = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+	// Drain until proxy closes the connection (must happen in ~5s, well below 30s idleTimeout).
+	_ = conn.SetReadDeadline(time.Now().Add(8 * time.Second))
+	_, _ = io.Copy(io.Discard, conn)
+	if elapsed := time.Since(start); elapsed > 7*time.Second {
+		t.Fatalf("half-open connection took too long to drain: %v", elapsed)
+	}
+}

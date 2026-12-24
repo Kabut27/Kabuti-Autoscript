@@ -447,7 +447,12 @@ func (s *server) relay(client net.Conn, clientReader io.Reader, upstream net.Con
 	go copyDir(upstream, clientReader, client)
 	go copyDir(client, upstream, upstream)
 	<-done
+	drainTimer := time.AfterFunc(5*time.Second, func() {
+		_ = client.Close()
+		_ = upstream.Close()
+	})
 	<-done
+	drainTimer.Stop()
 }
 
 func listenPort(host string, port int) (net.Listener, error) {

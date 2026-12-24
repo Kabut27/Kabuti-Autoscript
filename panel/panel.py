@@ -16,8 +16,8 @@ import csv
 import io
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from http import cookies
-from urllib.parse import urlparse, parse_qs
-from datetime import datetime, timedelta
+from urllib.parse import urlparse, parse_qs, unquote
+from datetime import datetime, timedelta, timezone
 
 # --- CONSTANTS ---
 APP_VERSION = "1.3.0"
@@ -60,7 +60,7 @@ def _chmod_private(path):
 def log_audit(actor, action, target="", detail="", ip=""):
     """Append a structured audit event without ever storing secrets."""
     entry = {
-        "ts": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "actor": str(actor)[:64],
         "action": str(action)[:64],
         "target": str(target)[:64],
@@ -212,7 +212,57 @@ def remove_user_artifacts(username):
         return
     for p in glob.glob(os.path.join(BW_DIR, f"{glob.escape(username)}.*")):
         _safe_remove(p)
+    for p in glob.glob(os.path.join(BW_DIR, "pidtrack", f"{glob.escape(username)}__*.last")):
+        _safe_remove(p)
     _safe_remove(os.path.join("/etc/kabuti-autoscript/banners", f"{username}.txt"))
+
+def _is_bw_locked(username):
+    return any(
+        os.path.exists(os.path.join(BW_DIR, f"{username}.{ext}"))
+        for ext in ("bw_locked", "conn_locked", "daily_locked")
+    )
+
+def _is_strike_locked(username):
+    if os.path.exists(os.path.join(BW_DIR, f"{username}.strike_banned")):
+        return True
+    until = read_file_int(os.path.join(BW_DIR, f"{username}.strike_until"), 0)
+    return until > int(time.time())
+
+def _validate_password(pwd):
+    s = str(pwd or "")
+    if not s or len(s) > 128 or ":" in s or "\n" in s or "\r" in s:
+        raise ValueError("Invalid password (1-128 chars, cannot contain ':' or newlines)")
+    return s
+
+def _validate_limits(days=None, conn=None, bw=None, dbw=None, hours=None):
+    if days is not None:
+        days = int(days)
+        if days < 1 or days > 3650:
+            raise ValueError("Days must be between 1 and 3650")
+    if hours is not None:
+        hours = int(hours)
+        if hours < 1 or hours > 720:
+            raise ValueError("Trial hours must be between 1 and 720")
+    if conn is not None:
+        conn = int(conn)
+        if conn < 1 or conn > 100:
+            raise ValueError("Connection limit must be between 1 and 100")
+    if bw is not None:
+        bw = float(bw)
+        if not math.isfinite(bw) or bw < 0 or bw > 100000:
+            raise ValueError("Bandwidth limit must be between 0 and 100000 GB")
+    if dbw is not None:
+        dbw = float(dbw)
+        if not math.isfinite(dbw) or dbw < 0 or dbw > 100000:
+            raise ValueError("Daily bandwidth limit must be between 0 and 100000 GB")
+    return days, conn, bw, dbw, hours
+
+def _write_db_lines_atomic(lines):
+    os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
+    tmp = DB_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+    os.replace(tmp, DB_FILE)
 
 def force_delete_system_user(username):
     """Kill all processes and force-delete a Linux system user."""
@@ -526,7 +576,7 @@ def get_detailed_sessions(allowed_usernames=None):
             args = parts[2] if len(parts) > 2 else ""
             if user not in managed:
                 continue
-            if "[priv]" in args or "sshd:" not in args and "notty" not in args:
+            if "[priv]" in args:
                 continue
             # Avoid duplicating privileged monitor parent when session child exists
             info = who_map.get(pid, {})
@@ -578,8 +628,10 @@ def load_nodes():
 
 def save_nodes(nodes):
     os.makedirs(os.path.dirname(NODES_FILE), exist_ok=True)
-    with open(NODES_FILE, "w", encoding="utf-8") as f:
+    tmp = NODES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(nodes, f, indent=2)
+    os.replace(tmp, NODES_FILE)
     _chmod_private(NODES_FILE)
 
 def sanitize_node(n):
@@ -608,8 +660,11 @@ def remote_node_request(node, method, path, body=None, timeout=5):
     req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read().decode("utf-8")
-            return r.status, json.loads(raw) if raw else {}
+            raw = r.read().decode("utf-8", errors="replace")
+            try:
+                return r.status, json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                return 502, {"error": "Invalid JSON from remote node (check Panel URL / port / secret path)"}
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="ignore")
         try:
@@ -721,7 +776,7 @@ def write_panel_creds(user, pass_plain=None, secret=None, panel_name=None, panel
     if pass_plain:
         creds["PANEL_PASS_HASH"] = hash_password(pass_plain)
     if secret is not None:
-        creds["PANEL_SECRET"] = secret.strip().lstrip('/')
+        creds["PANEL_SECRET"] = secret.strip().strip('/')
     if panel_name is not None:
         creds["PANEL_NAME"] = panel_name.strip() or "Kabuti Autoscript"
     if panel_logo is not None:
@@ -742,8 +797,16 @@ def generate_password(length=8):
     chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
     return "".join(secrets.choice(chars) for _ in range(length))
 
-def calculate_expire_date(days):
-    return (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d")
+def calculate_expire_date(days, base_date_str=None):
+    base = datetime.now().date()
+    if base_date_str and base_date_str != "Never":
+        try:
+            parsed = datetime.strptime(base_date_str, "%Y-%m-%d").date()
+            if parsed > base:
+                base = parsed
+        except ValueError:
+            pass
+    return (base + timedelta(days=int(days))).strftime("%Y-%m-%d")
 
 def check_session(headers):
     """Returns session info dict from Cookie or admin Bearer/X-API-Key, or None."""
@@ -794,7 +857,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
     def _normalize_api_path(self, raw_path, creds=None):
         if creds is None:
             creds = get_panel_creds()
-        secret = creds.get("PANEL_SECRET", "").strip().lstrip('/')
+        secret = creds.get("PANEL_SECRET", "").strip().strip('/')
         if secret and raw_path.startswith(f"/{secret}/api/"):
             return raw_path[len(secret) + 1:]
         return raw_path
@@ -842,7 +905,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             parsed_path = urlparse(self.path)
             raw_path = parsed_path.path.strip()
             creds = get_panel_creds()
-            secret = creds.get("PANEL_SECRET", "").strip().lstrip('/')
+            secret = creds.get("PANEL_SECRET", "").strip().strip('/')
             
             # Check secret path matching for HTML serving
             is_html_request = False
@@ -958,7 +1021,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 if not self._require_admin(session):
                     return
                 parts = api_path.split("/")
-                nid = parts[3] if len(parts) >= 5 else ""
+                nid = unquote(parts[3]) if len(parts) >= 5 else ""
                 node = next((n for n in load_nodes() if n.get("id") == nid), None)
                 if not node:
                     return self.send_json(404, {"error": "Node not found"})
@@ -1048,32 +1111,32 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             parts = path.split("/")
             if len(parts) < 5 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid user path"})
-            self.handle_user_action(parts[3], "lock", session=session)
+            self.handle_user_action(unquote(parts[3]), "lock", session=session)
         elif path.startswith("/api/users/") and path.endswith("/unlock"):
             parts = path.split("/")
             if len(parts) < 5 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid user path"})
-            self.handle_user_action(parts[3], "unlock", session=session)
+            self.handle_user_action(unquote(parts[3]), "unlock", session=session)
         elif path.startswith("/api/users/") and path.endswith("/renew"):
             parts = path.split("/")
             if len(parts) < 5 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid user path"})
-            self.handle_user_action(parts[3], "renew", body=body, session=session)
+            self.handle_user_action(unquote(parts[3]), "renew", body=body, session=session)
         elif path.startswith("/api/users/") and path.endswith("/reset-bandwidth"):
             parts = path.split("/")
             if len(parts) < 5 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid user path"})
-            self.handle_user_action(parts[3], "reset-bandwidth", session=session)
+            self.handle_user_action(unquote(parts[3]), "reset-bandwidth", session=session)
         elif path.startswith("/api/users/") and path.endswith("/kick"):
             parts = path.split("/")
             if len(parts) < 5 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid user path"})
-            self.handle_user_action(parts[3], "kick", body=body, session=session)
+            self.handle_user_action(unquote(parts[3]), "kick", body=body, session=session)
         elif path.startswith("/api/users/") and path.endswith("/reset-strikes"):
             parts = path.split("/")
             if len(parts) < 5 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid user path"})
-            self.handle_user_action(parts[3], "reset-strikes", session=session)
+            self.handle_user_action(unquote(parts[3]), "reset-strikes", session=session)
         elif path == "/api/nodes":
             if not self._require_admin(session):
                 return
@@ -1084,7 +1147,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             parts = path.split("/")
             if len(parts) < 5 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid node path"})
-            self.handle_node_action(parts[3], body, session)
+            self.handle_node_action(unquote(parts[3]), body, session)
         elif path == "/api/settings/api-key":
             if not self._require_admin(session):
                 return
@@ -1097,7 +1160,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             parts = path.split("/")
             if len(parts) < 5 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid service path"})
-            self.handle_protocol_restart(parts[3], session)
+            self.handle_protocol_restart(unquote(parts[3]), session)
         elif path == "/api/resellers":
             if not self._require_admin(session):
                 return
@@ -1112,14 +1175,14 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             parts = path.split("/")
             if len(parts) < 5 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid reseller path"})
-            self.handle_toggle_reseller(parts[3])
+            self.handle_toggle_reseller(unquote(parts[3]))
         elif path.startswith("/api/resellers/") and path.endswith("/add-credits"):
             if not self._require_admin(session):
                 return
             parts = path.split("/")
             if len(parts) < 5 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid reseller path"})
-            self.handle_add_credits(parts[3], body)
+            self.handle_add_credits(unquote(parts[3]), body)
         else:
             self.send_json(404, {"error": "Not Found"})
 
@@ -1150,7 +1213,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             parts = path.split("/")
             if len(parts) < 4 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid user path"})
-            self.handle_put_user(parts[3], body, session)
+            self.handle_put_user(unquote(parts[3]), body, session)
         elif path == "/api/settings":
             if not self._require_admin(session):
                 return
@@ -1174,7 +1237,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             parts = path.split("/")
             if len(parts) < 4 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid reseller path"})
-            self.handle_put_reseller(parts[3], body)
+            self.handle_put_reseller(unquote(parts[3]), body)
         else:
             self.send_json(404, {"error": "Not Found"})
 
@@ -1201,14 +1264,14 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 return self.send_json(400, {"error": "Invalid reseller path"})
             qs = parse_qs(urlparse(self.path).query)
             delete_users = qs.get("delete_users", ["0"])[0] == "1"
-            self.handle_delete_reseller(parts[3], delete_users)
+            self.handle_delete_reseller(unquote(parts[3]), delete_users)
         elif path.startswith("/api/nodes/"):
             if not self._require_admin(session):
                 return
             parts = path.split("/")
             if len(parts) < 4 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid node path"})
-            nid = parts[3]
+            nid = unquote(parts[3])
             nodes = load_nodes()
             new_nodes = [n for n in nodes if n.get("id") != nid]
             if len(new_nodes) == len(nodes):
@@ -1220,7 +1283,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             parts = path.split("/")
             if len(parts) < 4 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid user path"})
-            self.handle_delete_user(parts[3], session)
+            self.handle_delete_user(unquote(parts[3]), session)
         else:
             self.send_json(404, {"error": "Not Found"})
 
@@ -1426,7 +1489,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         locked_count = 0
         for u in users:
             un = u["username"]
-            if os.path.exists(f"{BW_DIR}/{un}.conn_locked") or os.path.exists(f"{BW_DIR}/{un}.daily_locked"):
+            if _is_bw_locked(un):
                 locked_count += 1
             try:
                 if u["expire_date"] != "Never" and u["expire_date"]:
@@ -1559,7 +1622,9 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
 
     def _create_user(self, un, pwd, days, conn, bw, dbw, acct_type="web", owner="admin"):
         if not re.match(r'^[a-zA-Z0-9_]{3,32}$', un):
-            raise ValueError("Invalid username")
+            raise ValueError("Invalid username (3-32 chars: letters, numbers, underscore)")
+        pwd = _validate_password(pwd)
+        days, conn, bw, dbw, _ = _validate_limits(days=days, conn=conn, bw=bw, dbw=dbw)
             
         if any(u["username"] == un for u in read_db()):
             raise ValueError("User already exists in DB")
@@ -1604,6 +1669,14 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
     def handle_post_users(self, body, session):
         try:
             owner = session.get("username", "admin") if session.get("role") == "reseller" else "admin"
+            un = str(body.get("username", "")).strip()
+            pwd = _validate_password(body.get("password", "") or generate_password())
+            days, conn, bw, dbw, _ = _validate_limits(
+                days=body.get("days", 30),
+                conn=body.get("conn_limit", 1),
+                bw=body.get("bandwidth_gb", 0),
+                dbw=body.get("daily_bandwidth_gb", 0),
+            )
 
             # Reseller quota check
             if session.get("role") == "reseller":
@@ -1613,24 +1686,14 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     return self.send_json(403, {"error": "Reseller account not found"})
                 
                 if r.get("type") == "credits":
-                    # Credit-based: check credit balance
-                    days = int(body.get("days", 30))
                     cost = calculate_credit_cost(days)
                     if r.get("credits", 0) < cost:
                         return self.send_json(403, {"error": f"Not enough credits. Need {cost}, have {r.get('credits', 0)}"})
                 else:
-                    # Quota-based: check user count
                     users = read_db()
                     owned = [u for u in users if u.get("owner") == session["username"]]
                     if len(owned) >= r["max_users"]:
                         return self.send_json(403, {"error": f"User limit reached ({r['max_users']})"})
-
-            un = body.get("username", "")
-            pwd = body.get("password", "") or generate_password()
-            days = int(body.get("days", 30))
-            conn = int(body.get("conn_limit", 1))
-            bw = float(body.get("bandwidth_gb", 0))
-            dbw = float(body.get("daily_bandwidth_gb", 0))
             
             new_u = self._create_user(un, pwd, days, conn, bw, dbw, owner=owner)
             
@@ -1651,9 +1714,21 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
     def handle_post_users_bulk(self, body, session):
         try:
             owner = session.get("username", "admin") if session.get("role") == "reseller" else "admin"
-            
+            prefix = str(body.get("prefix", "user")).strip()
+            if not re.match(r"^[a-zA-Z0-9_]{1,24}$", prefix):
+                return self.send_json(400, {"error": "Invalid prefix (1-24 chars: letters, numbers, underscore)"})
+            requested_count = int(body.get("count", 1))
+            if requested_count < 1 or requested_count > 100:
+                return self.send_json(400, {"error": "Count must be between 1 and 100"})
+            days, conn, bw, dbw, _ = _validate_limits(
+                days=body.get("days", 30),
+                conn=body.get("conn_limit", 1),
+                bw=body.get("bandwidth_gb", 0),
+                dbw=body.get("daily_bandwidth_gb", 0),
+            )
+
             # Reseller quota check
-            remaining_quota = float('inf')
+            remaining_quota = 100
             if session.get("role") == "reseller":
                 resellers = read_resellers()
                 r = next((x for x in resellers if x["username"] == session["username"]), None)
@@ -1661,9 +1736,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     return self.send_json(403, {"error": "Reseller account not found"})
                 
                 if r.get("type") == "credits":
-                    days_val = int(body.get("days", 30))
-                    cost_per = calculate_credit_cost(days_val)
-                    count_requested = int(body.get("count", 1))
+                    cost_per = calculate_credit_cost(days)
                     max_affordable = r.get("credits", 0) // cost_per if cost_per > 0 else 0
                     remaining_quota = max_affordable
                     if remaining_quota <= 0:
@@ -1675,19 +1748,14 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     if remaining_quota <= 0:
                         return self.send_json(403, {"error": f"User limit reached ({r['max_users']})"})
 
-            prefix = body.get("prefix", "user")
-            count = min(int(body.get("count", 1)), int(remaining_quota))
-            days = int(body.get("days", 30))
-            conn = int(body.get("conn_limit", 1))
-            bw = float(body.get("bandwidth_gb", 0))
-            dbw = float(body.get("daily_bandwidth_gb", 0))
-            
+            count = min(requested_count, int(remaining_quota))
             created = []
             existing_users = set(u["username"] for u in read_db())
             
             idx = 1
+            last_err = None
             for _ in range(count):
-                while f"{prefix}{idx}" in existing_users:
+                while f"{prefix}{idx}" in existing_users or len(f"{prefix}{idx}") < 3:
                     idx += 1
                 un = f"{prefix}{idx}"
                 pwd = generate_password()
@@ -1696,17 +1764,19 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     u = self._create_user(un, pwd, days, conn, bw, dbw, "bulk", owner=owner)
                     created.append(u)
                     existing_users.add(un)
-                except Exception as e:
-                    pass # skip failures in bulk
+                except Exception as create_err:
+                    last_err = create_err
                 idx += 1
+
+            if not created and last_err is not None:
+                return self.send_json(400, {"error": str(last_err)})
                 
             # Deduct credits if credit-based reseller
             if session.get("role") == "reseller" and len(created) > 0:
                 resellers = read_resellers()
                 r = next((x for x in resellers if x["username"] == session["username"]), None)
                 if r and r.get("type") == "credits":
-                    days_val = int(body.get("days", 30))
-                    total_cost = len(created) * calculate_credit_cost(days_val)
+                    total_cost = len(created) * calculate_credit_cost(days)
                     r["credits"] = max(0, r.get("credits", 0) - total_cost)
                     write_resellers(resellers)
             
@@ -1718,32 +1788,32 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
     def handle_post_trial_user(self, body, session):
         try:
             owner = session.get("username", "admin") if session.get("role") == "reseller" else "admin"
+            un = str(body.get("username", "")).strip()
+            if not un:
+                un = "trial_" + "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(5))
+            pwd = _validate_password(body.get("password", "") or generate_password())
+            _, conn, bw, _, hours = _validate_limits(
+                conn=body.get("conn_limit", 1),
+                bw=body.get("bandwidth_gb", 0),
+                hours=body.get("hours", 1),
+            )
+            days = hours // 24 if hours >= 24 else 1
 
-            # Reseller quota check
+            # Reseller quota / credits check
             if session.get("role") == "reseller":
                 resellers = read_resellers()
                 r = next((x for x in resellers if x["username"] == session["username"]), None)
                 if not r:
                     return self.send_json(403, {"error": "Reseller account not found"})
-                users = read_db()
-                owned = [u for u in users if u.get("owner") == session["username"]]
-                if len(owned) >= r["max_users"]:
-                    return self.send_json(403, {"error": f"User limit reached ({r['max_users']})"})
-
-            un = body.get("username", "")
-            if not un:
-                import random, string
-                un = "trial_" + "".join(random.choices(string.ascii_lowercase + string.digits, k=5))
-            pwd = body.get("password", "") or generate_password()
-            hours = int(body.get("hours", 1))
-            conn = int(body.get("conn_limit", 1))
-            bw = float(body.get("bandwidth_gb", 0))
-            
-            # Calculate days for expiry
-            if hours >= 24:
-                days = hours // 24
-            else:
-                days = 1  # At least 1 day for chage, at job does real cleanup
+                if r.get("type") == "credits":
+                    cost = calculate_credit_cost(days)
+                    if r.get("credits", 0) < cost:
+                        return self.send_json(403, {"error": f"Not enough credits. Need {cost}, have {r.get('credits', 0)}"})
+                else:
+                    users = read_db()
+                    owned = [u for u in users if u.get("owner") == session["username"]]
+                    if len(owned) >= r["max_users"]:
+                        return self.send_json(403, {"error": f"User limit reached ({r['max_users']})"})
             
             new_u = self._create_user(un, pwd, days, conn, bw, 0, acct_type="trial", owner=owner)
             
@@ -1752,8 +1822,6 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             if os.path.exists(cleanup_script):
                 run_cmd(["at", "now", "+", str(int(hours)), "hours"], input_data=f"{cleanup_script} {un}\n", ignore_errors=True)
             
-            # Calculate expiry timestamp for display
-            from datetime import datetime, timedelta
             expiry_time = (datetime.now() + timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
             new_u["expiry_time"] = expiry_time
             new_u["hours"] = hours
@@ -1763,8 +1831,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 resellers = read_resellers()
                 r = next((x for x in resellers if x["username"] == session["username"]), None)
                 if r and r.get("type") == "credits":
-                    days_val = hours // 24 if hours >= 24 else 1
-                    cost = calculate_credit_cost(days_val)
+                    cost = calculate_credit_cost(days)
                     r["credits"] = max(0, r.get("credits", 0) - cost)
                     write_resellers(resellers)
             
@@ -1777,6 +1844,27 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         if not self._check_user_ownership(username, session):
             return self.send_json(403, {"error": "Access denied"})
 
+        try:
+            new_pwd = _validate_password(body["password"]) if "password" in body and body["password"] is not None else None
+            new_days, new_conn, new_bw, new_dbw, _ = _validate_limits(
+                days=body["days"] if "days" in body and body["days"] is not None else None,
+                conn=body["conn_limit"] if "conn_limit" in body and body["conn_limit"] is not None else None,
+                bw=body["bandwidth_gb"] if "bandwidth_gb" in body and body["bandwidth_gb"] is not None else None,
+                dbw=body["daily_bandwidth_gb"] if "daily_bandwidth_gb" in body and body["daily_bandwidth_gb"] is not None else None,
+            )
+        except Exception as e:
+            return self.send_json(400, {"error": str(e)})
+
+        if new_days is not None and session.get("role") == "reseller":
+            resellers = read_resellers()
+            r = next((x for x in resellers if x["username"] == session["username"]), None)
+            if not r:
+                return self.send_json(403, {"error": "Reseller account not found"})
+            if r.get("type") == "credits":
+                cost = calculate_credit_cost(new_days)
+                if r.get("credits", 0) < cost:
+                    return self.send_json(403, {"error": f"Not enough credits. Need {cost}, have {r.get('credits', 0)}"})
+
         with db_lock:
             users = read_db()
             idx = next((i for i, u in enumerate(users) if u["username"] == username), -1)
@@ -1785,36 +1873,49 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 
             u = users[idx]
             
-            if "password" in body:
-                u["password"] = body["password"]
+            if new_pwd is not None:
+                u["password"] = new_pwd
                 run_cmd(["chpasswd"], input_data=f"{username}:{u['password']}\n")
                 
-            if "days" in body:
-                u["expire_date"] = calculate_expire_date(int(body["days"]))
+            if new_days is not None:
+                u["expire_date"] = calculate_expire_date(new_days)
                 run_cmd(["chage", "-E", u["expire_date"], username])
                 
-            if "conn_limit" in body:
-                u["conn_limit"] = int(body["conn_limit"])
+            if new_conn is not None:
+                u["conn_limit"] = new_conn
                 
-            if "bandwidth_gb" in body:
-                u["bandwidth_gb"] = float(body["bandwidth_gb"])
+            if new_bw is not None:
+                u["bandwidth_gb"] = new_bw
+                used_b = read_file_int(os.path.join(BW_DIR, f"{username}.usage"), 0)
+                if new_bw == 0 or used_b < int(new_bw * 1073741824):
+                    _safe_remove(os.path.join(BW_DIR, f"{username}.bw_locked"))
                 
-            if "daily_bandwidth_gb" in body:
-                u["daily_bandwidth_gb"] = float(body["daily_bandwidth_gb"])
+            if new_dbw is not None:
+                u["daily_bandwidth_gb"] = new_dbw
+                d_used_b = read_file_int(os.path.join(BW_DIR, f"{username}.daily_usage"), 0)
+                if new_dbw == 0 or d_used_b < int(new_dbw * 1073741824):
+                    _safe_remove(os.path.join(BW_DIR, f"{username}.daily_locked"))
+
+            if (new_bw is not None or new_dbw is not None or new_days is not None) and not _is_bw_locked(username) and not _is_strike_locked(username):
+                run_cmd(["usermod", "-U", username], ignore_errors=True)
 
             lines = []
-            with open(DB_FILE, "r") as f:
-                lines = f.readlines()
-                
-            with open(DB_FILE, "w") as f:
-                for line in lines:
-                    if line.startswith(f"{username}:"):
-                        f.write(format_db_line(u))
-                    else:
-                        f.write(line)
-                        
-            log_audit(session.get("username", ""), "user_edit", target=username, detail=",".join(sorted(body.keys())), ip=self._client_ip())
-            self.send_json(200, u)
+            if os.path.exists(DB_FILE):
+                with open(DB_FILE, "r", encoding="utf-8") as f:
+                    lines = f.readlines()
+            out_lines = [format_db_line(u) if line.startswith(f"{username}:") else line for line in lines]
+            _write_db_lines_atomic(out_lines)
+
+        if new_days is not None and session.get("role") == "reseller":
+            resellers = read_resellers()
+            r = next((x for x in resellers if x["username"] == session["username"]), None)
+            if r and r.get("type") == "credits":
+                cost = calculate_credit_cost(new_days)
+                r["credits"] = max(0, r.get("credits", 0) - cost)
+                write_resellers(resellers)
+
+        log_audit(session.get("username", ""), "user_edit", target=username, detail=",".join(sorted(body.keys())), ip=self._client_ip())
+        self.send_json(200, u)
 
     def handle_delete_user(self, username, session):
         if not self._check_user_ownership(username, session):
@@ -1823,14 +1924,10 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         force_delete_system_user(username)
         
         with db_lock:
-            lines = []
             if os.path.exists(DB_FILE):
-                with open(DB_FILE, "r") as f:
+                with open(DB_FILE, "r", encoding="utf-8") as f:
                     lines = f.readlines()
-                with open(DB_FILE, "w") as f:
-                    for line in lines:
-                        if not line.startswith(f"{username}:"):
-                            f.write(line)
+                _write_db_lines_atomic([line for line in lines if not line.startswith(f"{username}:")])
                             
         remove_user_artifacts(username)
         log_audit(session.get("username", ""), "user_delete", target=username, ip=self._client_ip())
@@ -1850,54 +1947,60 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             
         elif action == "unlock":
             run_cmd(["usermod", "-U", username])
-            _safe_remove(os.path.join(BW_DIR, f"{username}.conn_locked"))
-            _safe_remove(os.path.join(BW_DIR, f"{username}.daily_locked"))
-            _safe_remove(os.path.join(BW_DIR, f"{username}.strike_until"))
-            _safe_remove(os.path.join(BW_DIR, f"{username}.strike_banned"))
+            for ext in ("bw_locked", "conn_locked", "daily_locked", "strike_until", "strike_banned"):
+                _safe_remove(os.path.join(BW_DIR, f"{username}.{ext}"))
             log_audit(session.get("username", ""), "user_unlock", target=username, ip=self._client_ip())
             self.send_json(200, {"success": True})
 
         elif action == "reset-strikes":
-            _safe_remove(os.path.join(BW_DIR, f"{username}.strikes"))
-            _safe_remove(os.path.join(BW_DIR, f"{username}.strike_until"))
-            _safe_remove(os.path.join(BW_DIR, f"{username}.strike_banned"))
-            bw_locked = os.path.exists(os.path.join(BW_DIR, f"{username}.conn_locked")) or os.path.exists(os.path.join(BW_DIR, f"{username}.daily_locked"))
-            if not bw_locked:
+            for ext in ("strikes", "strike_until", "strike_banned"):
+                _safe_remove(os.path.join(BW_DIR, f"{username}.{ext}"))
+            if not _is_bw_locked(username):
                 run_cmd(["usermod", "-U", username], ignore_errors=True)
             log_audit(session.get("username", ""), "user_reset_strikes", target=username, ip=self._client_ip())
             self.send_json(200, {"success": True})
             
         elif action == "renew":
-            days = int(body.get("days", 30)) if body else 30
-            
-            # Deduct credits for credit-based reseller renewals
+            try:
+                days, _, _, _, _ = _validate_limits(days=body.get("days", 30) if body else 30)
+            except Exception as e:
+                return self.send_json(400, {"error": str(e)})
+
+            # Check credit balance before modifying DB
             if session and session.get("role") == "reseller":
                 resellers = read_resellers()
                 r = next((x for x in resellers if x["username"] == session["username"]), None)
-                if r and r.get("type") == "credits":
+                if not r:
+                    return self.send_json(403, {"error": "Reseller account not found"})
+                if r.get("type") == "credits":
                     cost = calculate_credit_cost(days)
                     if r.get("credits", 0) < cost:
                         return self.send_json(403, {"error": f"Not enough credits. Need {cost}, have {r.get('credits', 0)}"})
-                    r["credits"] = max(0, r.get("credits", 0) - cost)
-                    write_resellers(resellers)
             
             with db_lock:
                 users = read_db()
                 u = next((x for x in users if x["username"] == username), None)
                 if not u:
                     return self.send_json(404, {"error": "User not found"})
-                u["expire_date"] = calculate_expire_date(days)
+                u["expire_date"] = calculate_expire_date(days, base_date_str=u.get("expire_date"))
                 run_cmd(["chage", "-E", u["expire_date"], username])
+                if not _is_bw_locked(username) and not _is_strike_locked(username):
+                    run_cmd(["usermod", "-U", username], ignore_errors=True)
                 
                 lines = []
-                with open(DB_FILE, "r") as f:
-                    lines = f.readlines()
-                with open(DB_FILE, "w") as f:
-                    for line in lines:
-                        if line.startswith(f"{username}:"):
-                            f.write(format_db_line(u))
-                        else:
-                            f.write(line)
+                if os.path.exists(DB_FILE):
+                    with open(DB_FILE, "r", encoding="utf-8") as f:
+                        lines = f.readlines()
+                _write_db_lines_atomic([format_db_line(u) if line.startswith(f"{username}:") else line for line in lines])
+
+            if session and session.get("role") == "reseller":
+                resellers = read_resellers()
+                r = next((x for x in resellers if x["username"] == session["username"]), None)
+                if r and r.get("type") == "credits":
+                    cost = calculate_credit_cost(days)
+                    r["credits"] = max(0, r.get("credits", 0) - cost)
+                    write_resellers(resellers)
+
             log_audit(session.get("username", ""), "user_renew", target=username, detail=f"days={days},exp={u['expire_date']}", ip=self._client_ip())
             self.send_json(200, {"success": True, "expire_date": u["expire_date"]})
 
@@ -1924,9 +2027,10 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 f.write("0")
             with open(f"{BW_DIR}/{username}.daily_usage", "w") as f:
                 f.write("0")
-            _safe_remove(os.path.join(BW_DIR, f"{username}.conn_locked"))
-            _safe_remove(os.path.join(BW_DIR, f"{username}.daily_locked"))
-            run_cmd(["usermod", "-U", username])
+            for ext in ("bw_locked", "conn_locked", "daily_locked"):
+                _safe_remove(os.path.join(BW_DIR, f"{username}.{ext}"))
+            if not _is_strike_locked(username):
+                run_cmd(["usermod", "-U", username], ignore_errors=True)
             log_audit(session.get("username", ""), "user_reset_bw", target=username, ip=self._client_ip())
             self.send_json(200, {"success": True})
             
@@ -2080,7 +2184,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         curr_pwd = body.get("current_password", "")
         new_user = body.get("new_username", "").strip() or creds.get("PANEL_USER", "")
         new_pwd = body.get("new_password", "").strip() or None
-        new_secret = body.get("new_secret", "").strip().lstrip('/')
+        new_secret = body.get("new_secret", "").strip().strip('/')
         new_name = body.get("panel_name", "").strip()
         new_logo = body.get("panel_logo", "").strip()
         
@@ -2122,14 +2226,13 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
     def handle_post_reseller(self, body):
         try:
             un = body.get("username", "").strip()
-            pwd = body.get("password", "") or generate_password()
+            pwd = _validate_password(body.get("password", "") or generate_password())
             days = int(body.get("days", 30))
             max_users = int(body.get("max_users", 10))
 
             if not re.match(r'^[a-zA-Z0-9_]{3,32}$', un):
                 return self.send_json(400, {"error": "Invalid username (3-32 chars, alphanumeric + underscore)"})
 
-            # Check conflicts with admin username
             creds = get_panel_creds()
             if un == creds.get("PANEL_USER"):
                 return self.send_json(400, {"error": "Username conflicts with admin"})
@@ -2141,6 +2244,8 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             rtype = body.get("type", "quota")
             if rtype == "credits":
                 credits_amount = int(body.get("credits", 0))
+                if credits_amount < 0:
+                    return self.send_json(400, {"error": "Credits cannot be negative"})
                 new_r = {
                     "username": un,
                     "password": pwd,
@@ -2151,6 +2256,8 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     "credits": credits_amount
                 }
             else:
+                if days < 1 or days > 3650 or max_users < 1:
+                    return self.send_json(400, {"error": "Days (1-3650) and max_users (>=1) must be positive"})
                 new_r = {
                     "username": un,
                     "password": pwd,
@@ -2172,17 +2279,29 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         if idx == -1:
             return self.send_json(404, {"error": "Reseller not found"})
 
-        r = resellers[idx]
-        if "password" in body and body["password"]:
-            r["password"] = body["password"]
-        if "days" in body:
-            r["expire_date"] = calculate_expire_date(int(body["days"]))
-        if "max_users" in body:
-            r["max_users"] = int(body["max_users"])
-        if "add_credits" in body:
-            r["credits"] = r.get("credits", 0) + int(body["add_credits"])
-        if "set_credits" in body:
-            r["credits"] = int(body["set_credits"])
+        try:
+            r = resellers[idx]
+            if "password" in body and body["password"]:
+                r["password"] = _validate_password(body["password"])
+            if "days" in body:
+                d_val = int(body["days"])
+                if d_val < 1 or d_val > 3650:
+                    return self.send_json(400, {"error": "Days must be between 1 and 3650"})
+                r["expire_date"] = calculate_expire_date(d_val, base_date_str=r.get("expire_date"))
+            if "max_users" in body:
+                mu = int(body["max_users"])
+                if mu < 1:
+                    return self.send_json(400, {"error": "max_users must be >= 1"})
+                r["max_users"] = mu
+            if "add_credits" in body:
+                r["credits"] = max(0, r.get("credits", 0) + int(body["add_credits"]))
+            if "set_credits" in body:
+                sc = int(body["set_credits"])
+                if sc < 0:
+                    return self.send_json(400, {"error": "Credits cannot be negative"})
+                r["credits"] = sc
+        except Exception as e:
+            return self.send_json(400, {"error": str(e)})
 
         resellers[idx] = r
         write_resellers(resellers)
@@ -2201,10 +2320,18 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         # Lock/unlock all SSH users owned by this reseller
         users = read_db()
         owned = [u for u in users if u.get("owner") == username]
+        today = datetime.now().date()
         for u in owned:
             un = u["username"]
             if now_enabled:
-                run_cmd(["usermod", "-U", un], ignore_errors=True)
+                is_exp = False
+                try:
+                    if u.get("expire_date") and u["expire_date"] != "Never":
+                        is_exp = datetime.strptime(u["expire_date"], "%Y-%m-%d").date() < today
+                except ValueError:
+                    pass
+                if not is_exp and not _is_bw_locked(un) and not _is_strike_locked(un):
+                    run_cmd(["usermod", "-U", un], ignore_errors=True)
             else:
                 run_cmd(["usermod", "-L", un], ignore_errors=True)
                 run_cmd(["killall", "-u", un, "-9"], ignore_errors=True)
@@ -2226,7 +2353,10 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         if idx == -1:
             return self.send_json(404, {"error": "Reseller not found"})
         
-        amount = int(body.get("credits", 0))
+        try:
+            amount = int(body.get("credits", 0))
+        except (ValueError, TypeError):
+            return self.send_json(400, {"error": "Invalid credits value"})
         if amount <= 0:
             return self.send_json(400, {"error": "Credits must be positive"})
         
@@ -2250,14 +2380,13 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             
             with db_lock:
                 if os.path.exists(DB_FILE):
-                    with open(DB_FILE, "r") as f:
+                    with open(DB_FILE, "r", encoding="utf-8") as f:
                         lines = f.readlines()
                     owned_names = set(u["username"] for u in owned)
-                    with open(DB_FILE, "w") as f:
-                        for line in lines:
-                            parts = line.strip().split(":")
-                            if parts and parts[0] not in owned_names:
-                                f.write(line)
+                    _write_db_lines_atomic([
+                        line for line in lines
+                        if not (line.strip() and line.strip().split(":")[0] in owned_names)
+                    ])
 
         del resellers[idx]
         write_resellers(resellers)

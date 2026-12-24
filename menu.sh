@@ -8,7 +8,7 @@ case "${1:-}" in
         exit 0
         ;;
     --help|-h)
-        echo "Usage: menu [--install-setup | --uninstall | --version | --help]"
+        echo "Usage: menu [--install-setup | --sync-runtime | --uninstall | --version | --help]"
         exit 0
         ;;
 esac
@@ -425,6 +425,38 @@ db_has_user() {
     awk -F: -v target="$1" '$1 == target { found=1; exit } END { exit(found ? 0 : 1) }' "$DB_FILE"
 }
 
+_is_valid_username() {
+    [[ "$1" =~ ^[a-zA-Z0-9_]{3,32}$ ]]
+}
+
+_is_valid_password() {
+    local pw="$1"
+    [[ -n "$pw" && ${#pw} -le 128 && "$pw" != *:* && "$pw" != *$'\n'* && "$pw" != *$'\r'* ]]
+}
+
+_update_db_user_line() {
+    local target_u="$1" new_p="$2" new_e="$3" new_l="$4" new_bw="$5" new_dbw="$6"
+    [[ -f "$DB_FILE" ]] || return 1
+    local db_tmp
+    db_tmp=$(mktemp)
+    KBT_U="$target_u" KBT_P="$new_p" KBT_E="$new_e" KBT_L="$new_l" KBT_BW="$new_bw" KBT_DBW="$new_dbw" \
+    awk -F: -v OFS=: '
+        $1 == ENVIRON["KBT_U"] {
+            atype = (NF >= 7 && $7 != "") ? $7 : "cli"
+            owner = (NF >= 8 && $8 != "") ? $8 : "admin"
+            if (NF == 6 && $6 == "trial") {
+                atype = "trial"
+                owner = "admin"
+            }
+            print ENVIRON["KBT_U"], ENVIRON["KBT_P"], ENVIRON["KBT_E"], ENVIRON["KBT_L"], ENVIRON["KBT_BW"], ENVIRON["KBT_DBW"], atype, owner
+            next
+        }
+        { print }
+    ' "$DB_FILE" > "$db_tmp" && mv "$db_tmp" "$DB_FILE"
+    chmod 600 "$DB_FILE" 2>/dev/null || true
+    rm -f "$db_tmp" 2>/dev/null
+}
+
 is_kabuti_autoscript_orphan_user() {
     local username="$1"
     local passwd_line system_user _ uid _ home shell
@@ -504,11 +536,17 @@ delete_kabuti_autoscript_user_accounts() {
         else
             echo -e " ℹ️ System user '${C_YELLOW}$username${C_RESET}' was already missing. Removing manager data only."
         fi
-        rm -f "$BANDWIDTH_DIR/${username}.usage"
-        rm -f "$BANDWIDTH_DIR/${username}.daily_usage"
-        rm -f "$BANDWIDTH_DIR/${username}.conn_locked"
-        rm -f "$BANDWIDTH_DIR/${username}.daily_locked"
-        rm -rf "$BANDWIDTH_DIR/pidtrack/${username}"
+        rm -f "$BANDWIDTH_DIR/${username}.usage" \
+              "$BANDWIDTH_DIR/${username}.daily_usage" \
+              "$BANDWIDTH_DIR/${username}.bw_locked" \
+              "$BANDWIDTH_DIR/${username}.conn_locked" \
+              "$BANDWIDTH_DIR/${username}.daily_locked" \
+              "$BANDWIDTH_DIR/${username}.strikes" \
+              "$BANDWIDTH_DIR/${username}.strike_until" \
+              "$BANDWIDTH_DIR/${username}.strike_banned" \
+              "$BANDWIDTH_DIR/pidtrack/${username}__"*.last \
+              "/etc/kabuti-autoscript/banners/${username}.txt" 2>/dev/null
+        rm -rf "$BANDWIDTH_DIR/pidtrack/${username}" 2>/dev/null
     done
 
     if [[ -f "$DB_FILE" ]]; then
@@ -704,7 +742,7 @@ setup_limiter_service() {
     # Combined limiter + bandwidth monitoring
     cat > "$LIMITER_SCRIPT" << 'EOF'
 #!/bin/bash
-# Kabuti Autoscript limiter version 2026-12-24.1
+# Kabuti Autoscript limiter version 2026-12-24.2
 DB_FILE="/etc/kabuti-autoscript/users.db"
 BW_DIR="/etc/kabuti-autoscript/bandwidth"
 PID_DIR="$BW_DIR/pidtrack"
@@ -764,8 +802,10 @@ while true; do
         for locked_file in "$BW_DIR/"*.daily_locked; do
             [[ -f "$locked_file" ]] || continue
             locked_user=$(basename "$locked_file" .daily_locked)
-            usermod -U "$locked_user" &>/dev/null
             rm -f "$locked_file"
+            if [[ ! -f "$BW_DIR/${locked_user}.bw_locked" && ! -f "$BW_DIR/${locked_user}.strike_banned" && ! -f "$BW_DIR/${locked_user}.strike_until" && ! -f "$BW_DIR/${locked_user}.conn_locked" ]]; then
+                usermod -U "$locked_user" &>/dev/null
+            fi
         done
         echo "$today" > "$BW_DIR/current_date"
     fi
@@ -779,8 +819,10 @@ while true; do
         printf -v now_ts '%(%s)T' -1
         if (( now_ts - lock_ts >= CONN_LOCK_DURATION )); then
             conn_locked_user=$(basename "$conn_lock_file" .conn_locked)
-            usermod -U "$conn_locked_user" &>/dev/null
             rm -f "$conn_lock_file"
+            if [[ ! -f "$BW_DIR/${conn_locked_user}.bw_locked" && ! -f "$BW_DIR/${conn_locked_user}.daily_locked" && ! -f "$BW_DIR/${conn_locked_user}.strike_banned" && ! -f "$BW_DIR/${conn_locked_user}.strike_until" ]]; then
+                usermod -U "$conn_locked_user" &>/dev/null
+            fi
         fi
     done
 
@@ -876,7 +918,7 @@ while true; do
 
         # Auto-unlock expired temporary strike locks (never overrides permanent bans/BW locks)
         strike_until_file="$BW_DIR/${user}.strike_until"
-        if [[ -f "$strike_until_file" && ! -f "$BW_DIR/${user}.strike_banned" && ! -f "$BW_DIR/${user}.conn_locked" && ! -f "$BW_DIR/${user}.daily_locked" ]]; then
+        if [[ -f "$strike_until_file" && ! -f "$BW_DIR/${user}.strike_banned" && ! -f "$BW_DIR/${user}.bw_locked" && ! -f "$BW_DIR/${user}.conn_locked" && ! -f "$BW_DIR/${user}.daily_locked" ]]; then
             read -r s_until < "$strike_until_file"
             if [[ "$s_until" =~ ^[0-9]+$ ]] && (( current_ts >= s_until )); then
                 rm -f "$strike_until_file"
@@ -889,7 +931,7 @@ while true; do
 
         expiry_ts=0
         if [[ "$expiry" != "Never" && -n "$expiry" && "$expiry" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
-            expiry_ts=$(date -d "$expiry" +%s 2>/dev/null || echo 0)
+            expiry_ts=$(date -d "$expiry 23:59:59" +%s 2>/dev/null || echo 0)
             if [[ "$expiry_ts" =~ ^[0-9]+$ ]] && (( expiry_ts > 0 && expiry_ts < current_ts )); then
                 if ! $user_locked; then
                     usermod -L "$user" &>/dev/null
@@ -992,7 +1034,8 @@ while true; do
                 used_gb_int=$((accum_disp / 1073741824))
                 used_gb_frac=$(( (accum_disp % 1073741824) * 100 / 1073741824 ))
                 printf -v used_gb "%d.%02d" "$used_gb_int" "$used_gb_frac"
-                quota_b=$(( ${bandwidth_gb%%.*} * 1073741824 ))
+                quota_b=$(awk -v g="$bandwidth_gb" 'BEGIN{printf "%.0f", g * 1073741824}')
+                [[ "$quota_b" =~ ^[0-9]+$ ]] || quota_b=0
                 remain_b=$(( quota_b - accum_disp ))
                 (( remain_b < 0 )) && remain_b=0
                 remain_gb_int=$((remain_b / 1073741824))
@@ -1019,7 +1062,8 @@ while true; do
                 used_gb_int=$((accum_disp / 1073741824))
                 used_gb_frac=$(( (accum_disp % 1073741824) * 100 / 1073741824 ))
                 printf -v used_gb "%d.%02d" "$used_gb_int" "$used_gb_frac"
-                quota_b=$(( ${daily_bandwidth_gb%%.*} * 1073741824 ))
+                quota_b=$(awk -v g="$daily_bandwidth_gb" 'BEGIN{printf "%.0f", g * 1073741824}')
+                [[ "$quota_b" =~ ^[0-9]+$ ]] || quota_b=0
                 remain_b=$(( quota_b - accum_disp ))
                 (( remain_b < 0 )) && remain_b=0
                 remain_gb_int=$((remain_b / 1073741824))
@@ -1088,10 +1132,13 @@ while true; do
         printf "%s\n" "$new_total" > "$usagefile"
 
         if awk "BEGIN{exit(!($bandwidth_gb > 0))}" 2>/dev/null; then
-            quota_bytes=$(awk "BEGIN{printf \"%.0f\", $bandwidth_gb * 1073741824}")
+            quota_bytes=$(awk -v g="$bandwidth_gb" 'BEGIN{printf "%.0f", g * 1073741824}')
             if [[ "$quota_bytes" =~ ^[0-9]+$ ]] && (( quota_bytes > 0 && new_total >= quota_bytes )); then
+                touch "$BW_DIR/${user}.bw_locked"
                 if ! $user_locked; then
                     usermod -L "$user" &>/dev/null
+                    killall -u "$user" -9 &>/dev/null
+                    pkill -9 -u "$user" &>/dev/null
                     locked_users["$user"]=1
                     user_locked=true
                 fi
@@ -1108,13 +1155,15 @@ while true; do
         printf "%s\n" "$new_daily_total" > "$daily_usagefile"
         
         if awk "BEGIN{exit(!($daily_bandwidth_gb > 0))}" 2>/dev/null; then
-            d_quota_bytes=$(awk "BEGIN{printf \"%.0f\", $daily_bandwidth_gb * 1073741824}")
+            d_quota_bytes=$(awk -v g="$daily_bandwidth_gb" 'BEGIN{printf "%.0f", g * 1073741824}')
             if [[ "$d_quota_bytes" =~ ^[0-9]+$ ]] && (( d_quota_bytes > 0 && new_daily_total >= d_quota_bytes )); then
+                touch "$BW_DIR/${user}.daily_locked"
                 if ! $user_locked; then
                     usermod -L "$user" &>/dev/null
+                    killall -u "$user" -9 &>/dev/null
+                    pkill -9 -u "$user" &>/dev/null
                     locked_users["$user"]=1
                     user_locked=true
-                    touch "$BW_DIR/${user}.daily_locked"
                 fi
             fi
         fi
@@ -1162,7 +1211,7 @@ EOF
 }
 
 sync_runtime_components_if_needed() {
-    local limiter_marker="# Kabuti Autoscript limiter version 2026-12-24.1"
+    local limiter_marker="# Kabuti Autoscript limiter version 2026-12-24.2"
     cleanup_legacy_bandwidth_runtime
     setup_trial_cleanup_script >/dev/null 2>&1
     if [[ ! -f "$LIMITER_SCRIPT" ]] || ! grep -Fqx "$limiter_marker" "$LIMITER_SCRIPT" 2>/dev/null; then
@@ -1212,13 +1261,14 @@ DB_FILE="/etc/kabuti-autoscript/users.db"
 BW_DIR="/etc/kabuti-autoscript/bandwidth"
 
 username="$1"
-if [[ -z "$username" ]]; then exit 1; fi
+if [[ -z "$username" || ! "$username" =~ ^[a-zA-Z0-9_]{3,32}$ ]]; then exit 1; fi
+if [[ ! -f "$DB_FILE" ]]; then exit 0; fi
 
-db_line=$(grep "^${username}:" "$DB_FILE" 2>/dev/null | head -n 1)
+db_line=$(awk -F: -v u="$username" '$1 == u { print; exit }' "$DB_FILE" 2>/dev/null)
 if [[ -z "$db_line" ]]; then exit 0; fi
 
-IFS=: read -r _ _ _ _ _ trial_marker _rest <<< "$db_line"
-if [[ "$trial_marker" != "trial" ]]; then
+IFS=: read -r _ _ _ _ _ field6 field7 _rest <<< "$db_line"
+if [[ "$field6" != "trial" && "$field7" != "trial" ]]; then
     exit 0
 fi
 
@@ -1230,12 +1280,27 @@ sleep 1
 # Delete system user
 userdel -rf "$username" &>/dev/null
 
-# Remove from DB
-sed -i "/^${username}:/d" "$DB_FILE"
+# Atomically remove from DB
+db_tmp=$(mktemp)
+if awk -F: -v u="$username" '$1 != u' "$DB_FILE" > "$db_tmp"; then
+    mv "$db_tmp" "$DB_FILE"
+    chmod 600 "$DB_FILE" 2>/dev/null || true
+else
+    rm -f "$db_tmp"
+fi
 
-# Remove bandwidth tracking
-rm -f "$BW_DIR/${username}.usage"
-rm -rf "$BW_DIR/pidtrack/${username}"
+# Remove bandwidth, strike, pidtrack, and dynamic banner artifacts
+rm -f "$BW_DIR/${username}.usage" \
+      "$BW_DIR/${username}.daily_usage" \
+      "$BW_DIR/${username}.bw_locked" \
+      "$BW_DIR/${username}.conn_locked" \
+      "$BW_DIR/${username}.daily_locked" \
+      "$BW_DIR/${username}.strikes" \
+      "$BW_DIR/${username}.strike_until" \
+      "$BW_DIR/${username}.strike_banned" \
+      "$BW_DIR/pidtrack/${username}__"*.last \
+      "/etc/kabuti-autoscript/banners/${username}.txt" 2>/dev/null
+rm -rf "$BW_DIR/pidtrack/${username}" 2>/dev/null
 TREOF
     chmod +x "$TRIAL_CLEANUP_SCRIPT"
 }
@@ -1462,7 +1527,7 @@ _select_user_interface() {
         SELECTED_USER="NO_USERS"; return
     fi
     
-    mapfile -t all_users < <(cut -d: -f1 "$DB_FILE" | sort)
+    mapfile -t all_users < <(awk -F: 'NF>=2 && $1 != "" && $1 !~ /^#/ {print $1}' "$DB_FILE" | sort)
     local -A all_user_lookup=()
     local username
     for username in "${all_users[@]}"; do
@@ -1525,7 +1590,7 @@ _select_multi_user_interface() {
     local username
 
     if [[ -s $DB_FILE ]]; then
-        mapfile -t all_users < <(cut -d: -f1 "$DB_FILE" | sort)
+        mapfile -t all_users < <(awk -F: 'NF>=2 && $1 != "" && $1 !~ /^#/ {print $1}' "$DB_FILE" | sort)
     fi
 
     if [[ "$include_orphan_users" == "true" ]]; then
@@ -1666,11 +1731,18 @@ _select_multi_user_interface() {
 get_user_status() {
     local username="$1"
     if ! id "$username" &>/dev/null; then echo -e "${C_RED}Not Found${C_RESET}"; return; fi
-    local expiry_date=$(grep "^$username:" "$DB_FILE" | cut -d: -f3)
+    local expiry_date
+    expiry_date=$(awk -F: -v u="$username" '$1 == u {print $3; exit}' "$DB_FILE")
     if passwd -S "$username" 2>/dev/null | grep -q " L "; then echo -e "${C_YELLOW}🔒 Locked${C_RESET}"; return; fi
-    local expiry_ts=$(date -d "$expiry_date" +%s 2>/dev/null || echo 0)
-    local current_ts=$(date +%s)
-    if [[ $expiry_ts -lt $current_ts ]]; then echo -e "${C_RED}🗓️ Expired${C_RESET}"; return; fi
+    if [[ -n "$expiry_date" && "$expiry_date" != "Never" ]]; then
+        local expiry_ts current_ts
+        expiry_ts=$(date -d "$expiry_date 23:59:59" +%s 2>/dev/null || echo 0)
+        current_ts=$(date +%s)
+        if [[ "$expiry_ts" =~ ^[0-9]+$ ]] && (( expiry_ts > 0 && expiry_ts < current_ts )); then
+            echo -e "${C_RED}🗓️ Expired${C_RESET}"
+            return
+        fi
+    fi
     echo -e "${C_GREEN}🟢 Active${C_RESET}"
 }
 
@@ -1685,6 +1757,10 @@ create_user() {
     fi
     if [[ -z "$username" ]]; then
         echo -e "\n${C_RED}❌ Error: Username cannot be empty.${C_RESET}"
+        return
+    fi
+    if ! _is_valid_username "$username"; then
+        echo -e "\n${C_RED}❌ Error: Username must be 3-32 characters (letters, numbers, underscore only).${C_RESET}"
         return
     fi
     if db_has_user "$username"; then
@@ -1714,16 +1790,18 @@ create_user() {
             password=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 8)
             echo -e "${C_GREEN}🔑 Auto-generated password: ${C_YELLOW}$password${C_RESET}"
             break
+        elif ! _is_valid_password "$password"; then
+            echo -e "${C_RED}❌ Password cannot contain ':' or exceed 128 characters.${C_RESET}"
         else
             break
         fi
     done
     read -p "🗓️ Enter account duration (in days) [30]: " days
     days=${days:-30}
-    if ! [[ "$days" =~ ^[0-9]+$ ]]; then echo -e "\n${C_RED}❌ Invalid number.${C_RESET}"; return; fi
+    if ! [[ "$days" =~ ^[0-9]+$ ]] || (( days < 1 || days > 3650 )); then echo -e "\n${C_RED}❌ Invalid duration (1-3650 days).${C_RESET}"; return; fi
     read -p "📶 Enter simultaneous connection limit [1]: " limit
     limit=${limit:-1}
-    if ! [[ "$limit" =~ ^[0-9]+$ ]]; then echo -e "\n${C_RED}❌ Invalid number.${C_RESET}"; return; fi
+    if ! [[ "$limit" =~ ^[0-9]+$ ]] || (( limit < 1 || limit > 100 )); then echo -e "\n${C_RED}❌ Invalid connection limit (1-100).${C_RESET}"; return; fi
     read -p "📦 Enter bandwidth limit in GB (0 = unlimited) [0]: " bandwidth_gb
     bandwidth_gb=${bandwidth_gb:-0}
     if ! [[ "$bandwidth_gb" =~ ^[0-9]+\.?[0-9]*$ ]]; then echo -e "\n${C_RED}❌ Invalid number.${C_RESET}"; return; fi
@@ -1740,7 +1818,7 @@ create_user() {
     fi
     usermod -aG "$FF_USERS_GROUP" "$username" 2>/dev/null
     echo "$username:$password" | chpasswd; chage -E "$expire_date" "$username"
-    echo "$username:$password:$expire_date:$limit:$bandwidth_gb:$daily_bandwidth_gb:trial" >> "$DB_FILE"
+    echo "$username:$password:$expire_date:$limit:$bandwidth_gb:$daily_bandwidth_gb:cli:admin" >> "$DB_FILE"
     
     local bw_display="Unlimited"
     if [[ "$bandwidth_gb" != "0" ]]; then bw_display="${bandwidth_gb} GB"; fi
@@ -1844,56 +1922,70 @@ edit_user() {
                    new_pass=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 8)
                    echo -e "${C_GREEN}🔑 Auto-generated: ${C_YELLOW}$new_pass${C_RESET}"
                fi
-               echo "$username:$new_pass" | chpasswd
-               sed -i "s/^$username:.*/$username:$new_pass:$cur_expiry:$cur_limit:$cur_bw:$cur_daily_bw/" "$DB_FILE"
-               echo -e "\n${C_GREEN}✅ Password for '$username' changed to: ${C_YELLOW}$new_pass${C_RESET}"
+               if ! _is_valid_password "$new_pass"; then
+                   echo -e "\n${C_RED}❌ Password cannot contain ':' or exceed 128 characters.${C_RESET}"
+               else
+                   echo "$username:$new_pass" | chpasswd
+                   _update_db_user_line "$username" "$new_pass" "$cur_expiry" "$cur_limit" "$cur_bw" "$cur_daily_bw"
+                   echo -e "\n${C_GREEN}✅ Password for '$username' changed to: ${C_YELLOW}$new_pass${C_RESET}"
+               fi
                ;;
             2) read -p "Enter new duration (in days from today): " days
-               if [[ "$days" =~ ^[0-9]+$ ]]; then
+               if [[ "$days" =~ ^[0-9]+$ ]] && (( days >= 1 && days <= 3650 )); then
                    local new_expire_date; new_expire_date=$(date -d "+$days days" +%Y-%m-%d); chage -E "$new_expire_date" "$username"
-                   sed -i "s/^$username:.*/$username:$cur_pass:$new_expire_date:$cur_limit:$cur_bw:$cur_daily_bw/" "$DB_FILE"
+                   _update_db_user_line "$username" "$cur_pass" "$new_expire_date" "$cur_limit" "$cur_bw" "$cur_daily_bw"
                    echo -e "\n${C_GREEN}✅ Expiration for '$username' set to ${C_YELLOW}$new_expire_date${C_RESET}."
-               else echo -e "\n${C_RED}❌ Invalid number of days.${C_RESET}"; fi ;;
+               else echo -e "\n${C_RED}❌ Invalid number of days (1-3650).${C_RESET}"; fi ;;
             3) read -p "Enter new simultaneous connection limit: " new_limit
-               if [[ "$new_limit" =~ ^[0-9]+$ ]]; then
-                   sed -i "s/^$username:.*/$username:$cur_pass:$cur_expiry:$new_limit:$cur_bw:$cur_daily_bw/" "$DB_FILE"
+               if [[ "$new_limit" =~ ^[0-9]+$ ]] && (( new_limit >= 1 && new_limit <= 100 )); then
+                   _update_db_user_line "$username" "$cur_pass" "$cur_expiry" "$new_limit" "$cur_bw" "$cur_daily_bw"
                    echo -e "\n${C_GREEN}✅ Connection limit for '$username' set to ${C_YELLOW}$new_limit${C_RESET}."
-               else echo -e "\n${C_RED}❌ Invalid limit.${C_RESET}"; fi ;;
+               else echo -e "\n${C_RED}❌ Invalid limit (1-100).${C_RESET}"; fi ;;
             4) read -p "Enter new TOTAL bandwidth limit in GB (0 = unlimited): " new_bw
                if [[ "$new_bw" =~ ^[0-9]+\.?[0-9]*$ ]]; then
-                   sed -i "s/^$username:.*/$username:$cur_pass:$cur_expiry:$cur_limit:$new_bw:$cur_daily_bw/" "$DB_FILE"
+                   _update_db_user_line "$username" "$cur_pass" "$cur_expiry" "$cur_limit" "$new_bw" "$cur_daily_bw"
                    local bw_msg="Unlimited"; [[ "$new_bw" != "0" ]] && bw_msg="${new_bw} GB"
                    echo -e "\n${C_GREEN}✅ Total bandwidth limit for '$username' set to ${C_YELLOW}$bw_msg${C_RESET}."
-                   # Unlock user if they were locked due to bandwidth
-                   if [[ "$new_bw" == "0" ]] || [[ -f "$BANDWIDTH_DIR/${username}.usage" ]]; then
-                       local used_bytes; used_bytes=$(cat "$BANDWIDTH_DIR/${username}.usage" 2>/dev/null || echo 0)
-                       local new_quota_bytes; new_quota_bytes=$(awk "BEGIN {printf \"%.0f\", $new_bw * 1073741824}")
-                       if [[ "$new_bw" == "0" ]] || [[ "$used_bytes" -lt "$new_quota_bytes" ]]; then
+                   local used_bytes=0
+                   if [[ -f "$BANDWIDTH_DIR/${username}.usage" ]]; then
+                       read -r used_bytes < "$BANDWIDTH_DIR/${username}.usage" 2>/dev/null || used_bytes=0
+                       [[ "$used_bytes" =~ ^[0-9]+$ ]] || used_bytes=0
+                   fi
+                   local new_quota_bytes
+                   new_quota_bytes=$(awk -v g="$new_bw" 'BEGIN {printf "%.0f", g * 1073741824}')
+                   if [[ "$new_bw" == "0" ]] || (( used_bytes < new_quota_bytes )); then
+                       rm -f "$BANDWIDTH_DIR/${username}.bw_locked"
+                       if [[ ! -f "$BANDWIDTH_DIR/${username}.daily_locked" && ! -f "$BANDWIDTH_DIR/${username}.strike_banned" && ! -f "$BANDWIDTH_DIR/${username}.strike_until" ]]; then
                            usermod -U "$username" &>/dev/null
                        fi
                    fi
                else echo -e "\n${C_RED}❌ Invalid bandwidth value.${C_RESET}"; fi ;;
             5) read -p "Enter new DAILY bandwidth limit in GB (0 = unlimited): " new_daily_bw
                if [[ "$new_daily_bw" =~ ^[0-9]+\.?[0-9]*$ ]]; then
-                   sed -i "s/^$username:.*/$username:$cur_pass:$cur_expiry:$cur_limit:$cur_bw:$new_daily_bw/" "$DB_FILE"
+                   _update_db_user_line "$username" "$cur_pass" "$cur_expiry" "$cur_limit" "$cur_bw" "$new_daily_bw"
                    local daily_bw_msg="Unlimited"; [[ "$new_daily_bw" != "0" ]] && daily_bw_msg="${new_daily_bw} GB/day"
                    echo -e "\n${C_GREEN}✅ Daily bandwidth limit for '$username' set to ${C_YELLOW}$daily_bw_msg${C_RESET}."
-                   # Unlock user if they were locked due to daily bandwidth
-                   if [[ "$new_daily_bw" == "0" ]] || [[ -f "$BANDWIDTH_DIR/${username}.daily_usage" ]]; then
-                       local d_used_bytes; d_used_bytes=$(cat "$BANDWIDTH_DIR/${username}.daily_usage" 2>/dev/null || echo 0)
-                       local new_d_quota_bytes; new_d_quota_bytes=$(awk "BEGIN {printf \"%.0f\", $new_daily_bw * 1073741824}")
-                       if [[ "$new_daily_bw" == "0" ]] || [[ "$d_used_bytes" -lt "$new_d_quota_bytes" ]]; then
+                   local d_used_bytes=0
+                   if [[ -f "$BANDWIDTH_DIR/${username}.daily_usage" ]]; then
+                       read -r d_used_bytes < "$BANDWIDTH_DIR/${username}.daily_usage" 2>/dev/null || d_used_bytes=0
+                       [[ "$d_used_bytes" =~ ^[0-9]+$ ]] || d_used_bytes=0
+                   fi
+                   local new_d_quota_bytes
+                   new_d_quota_bytes=$(awk -v g="$new_daily_bw" 'BEGIN {printf "%.0f", g * 1073741824}')
+                   if [[ "$new_daily_bw" == "0" ]] || (( d_used_bytes < new_d_quota_bytes )); then
+                       rm -f "$BANDWIDTH_DIR/${username}.daily_locked"
+                       if [[ ! -f "$BANDWIDTH_DIR/${username}.bw_locked" && ! -f "$BANDWIDTH_DIR/${username}.strike_banned" && ! -f "$BANDWIDTH_DIR/${username}.strike_until" ]]; then
                            usermod -U "$username" &>/dev/null
-                           rm -f "$BANDWIDTH_DIR/${username}.daily_locked"
                        fi
                    fi
                else echo -e "\n${C_RED}❌ Invalid bandwidth value.${C_RESET}"; fi ;;
             6)
                echo "0" > "$BANDWIDTH_DIR/${username}.usage"
                echo "0" > "$BANDWIDTH_DIR/${username}.daily_usage"
-               rm -f "$BANDWIDTH_DIR/${username}.daily_locked"
-               # Unlock user if they were locked due to bandwidth
-               usermod -U "$username" &>/dev/null
+               rm -f "$BANDWIDTH_DIR/${username}.bw_locked" "$BANDWIDTH_DIR/${username}.daily_locked" "$BANDWIDTH_DIR/${username}.conn_locked"
+               if [[ ! -f "$BANDWIDTH_DIR/${username}.strike_banned" && ! -f "$BANDWIDTH_DIR/${username}.strike_until" ]]; then
+                   usermod -U "$username" &>/dev/null
+               fi
                echo -e "\n${C_GREEN}✅ All bandwidth counters for '$username' have been reset to 0.${C_RESET}"
                ;;
             0) return ;;
@@ -1935,8 +2027,12 @@ unlock_user() {
              continue
         fi
         
-        usermod -U "$u"
-        if [ $? -eq 0 ]; then
+        if usermod -U "$u"; then
+            rm -f "$BANDWIDTH_DIR/${u}.bw_locked" \
+                  "$BANDWIDTH_DIR/${u}.conn_locked" \
+                  "$BANDWIDTH_DIR/${u}.daily_locked" \
+                  "$BANDWIDTH_DIR/${u}.strike_until" \
+                  "$BANDWIDTH_DIR/${u}.strike_banned" 2>/dev/null
             echo -e " ✅ ${C_YELLOW}$u${C_RESET} unlocked."
         else
             echo -e " ❌ Failed to unlock ${C_YELLOW}$u${C_RESET}."
@@ -1977,6 +2073,7 @@ list_users() {
     refresh_ssh_session_cache
 
     while IFS=: read -r user pass expiry limit bandwidth_gb daily_bandwidth_gb _extra; do
+        [[ -z "$user" || "$user" == \#* ]] && continue
         local online_count="${SSH_SESSION_COUNTS[$user]:-0}"
         local connection_string="$online_count / $limit"
         local plain_status="Active"
@@ -2035,7 +2132,7 @@ list_users() {
             status="${C_RED}Not Found${C_RESET}"
         elif [[ -n "$expiry" && "$expiry" != "Never" ]]; then
             local expiry_ts
-            expiry_ts=$(date -d "$expiry" +%s 2>/dev/null || echo 0)
+            expiry_ts=$(date -d "$expiry 23:59:59" +%s 2>/dev/null || echo 0)
             if [[ "$expiry_ts" =~ ^[0-9]+$ ]] && (( expiry_ts > 0 && expiry_ts < current_ts )); then
                 plain_status="Expired"
                 status="${C_RED}🗓️ Expired${C_RESET}"
@@ -2073,17 +2170,37 @@ list_users() {
 renew_user() {
     _select_multi_user_interface "--- 🔄 Renew Users ---"
     if [[ ${#SELECTED_USERS[@]} -eq 0 || "${SELECTED_USERS[0]}" == "NO_USERS" ]]; then return; fi
-    read -p "👉 Enter number of days to extend the account(s): " days; if ! [[ "$days" =~ ^[0-9]+$ ]]; then echo -e "\n${C_RED}❌ Invalid number.${C_RESET}"; return; fi
-    local new_expire_date; new_expire_date=$(date -d "+$days days" +%Y-%m-%d)
-    
+    read -p "👉 Enter number of days to extend the account(s): " days
+    if ! [[ "$days" =~ ^[0-9]+$ ]] || (( days < 1 || days > 3650 )); then
+        echo -e "\n${C_RED}❌ Invalid number of days (1-3650).${C_RESET}"
+        return
+    fi
+
+    local today_ts
+    today_ts=$(date -d "$(date +%F)" +%s 2>/dev/null || date +%s)
+
     echo -e "\n${C_BLUE}🔄 Renewing selected users for $days days...${C_RESET}"
     for u in "${SELECTED_USERS[@]}"; do
-        chage -E "$new_expire_date" "$u"
-        local line pass _expiry limit bw
-        line=$(grep "^$u:" "$DB_FILE")
-        IFS=: read -r _ pass _expiry limit bw _ <<< "$line"
+        local line pass cur_expiry limit bw dbw cur_exp_ts new_expire_date
+        line=$(awk -F: -v target="$u" '$1 == target {print; exit}' "$DB_FILE")
+        [[ -n "$line" ]] || continue
+        IFS=: read -r _ pass cur_expiry limit bw dbw _ <<< "$line"
         [[ -z "$bw" ]] && bw="0"
-        sed -i "s/^$u:.*/$u:$pass:$new_expire_date:$limit:$bw/" "$DB_FILE"
+        [[ ! "$dbw" =~ ^[0-9]+\.?[0-9]*$ ]] && dbw="0"
+        cur_exp_ts=0
+        if [[ "$cur_expiry" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            cur_exp_ts=$(date -d "$cur_expiry" +%s 2>/dev/null || echo 0)
+        fi
+        if [[ "$cur_exp_ts" =~ ^[0-9]+$ ]] && (( cur_exp_ts > today_ts )); then
+            new_expire_date=$(date -d "$cur_expiry + $days days" +%Y-%m-%d)
+        else
+            new_expire_date=$(date -d "+$days days" +%Y-%m-%d)
+        fi
+        chage -E "$new_expire_date" "$u" &>/dev/null || true
+        _update_db_user_line "$u" "$pass" "$new_expire_date" "$limit" "$bw" "$dbw"
+        if [[ ! -f "$BANDWIDTH_DIR/${u}.bw_locked" && ! -f "$BANDWIDTH_DIR/${u}.daily_locked" && ! -f "$BANDWIDTH_DIR/${u}.strike_banned" && ! -f "$BANDWIDTH_DIR/${u}.strike_until" ]]; then
+            usermod -U "$u" &>/dev/null || true
+        fi
         echo -e " ✅ ${C_YELLOW}$u${C_RESET} renewed until ${C_GREEN}${new_expire_date}${C_RESET}."
     done
 }
@@ -2102,10 +2219,12 @@ cleanup_expired() {
     fi
     
     while IFS=: read -r user pass expiry limit bandwidth_gb _extra; do
+        [[ -z "$user" || "$user" == \#* ]] && continue
+        [[ -z "$expiry" || "$expiry" == "Never" ]] && continue
         local expiry_ts
-        expiry_ts=$(date -d "$expiry" +%s 2>/dev/null || echo 0)
+        expiry_ts=$(date -d "$expiry 23:59:59" +%s 2>/dev/null || echo 0)
         
-        if [[ $expiry_ts -lt $current_ts && $expiry_ts -ne 0 ]]; then
+        if [[ "$expiry_ts" =~ ^[0-9]+$ ]] && (( expiry_ts > 0 && expiry_ts < current_ts )); then
             expired_users+=("$user")
         fi
     done < "$DB_FILE"
@@ -2177,27 +2296,26 @@ restore_user_data() {
     echo -e "${C_BLUE}⚙️ Overwriting current user database...${C_RESET}"
     mkdir -p "$DB_DIR"
     cp "$restored_db_file" "$DB_FILE"
-    if [ -d "$temp_dir/kabuti-autoscript/ssl" ]; then
-        cp -r "$temp_dir/kabuti-autoscript/ssl" "$DB_DIR/"
-    fi
-    if [ -d "$temp_dir/kabuti-autoscript/dnstt" ]; then
-        cp -r "$temp_dir/kabuti-autoscript/dnstt" "$DB_DIR/"
-    fi
-    if [ -f "$temp_dir/kabuti-autoscript/dns_info.conf" ]; then
-        cp "$temp_dir/kabuti-autoscript/dns_info.conf" "$DB_DIR/"
-    fi
-    if [ -f "$temp_dir/kabuti-autoscript/dnstt_info.conf" ]; then
-        cp "$temp_dir/kabuti-autoscript/dnstt_info.conf" "$DB_DIR/"
-    fi
-    if [ -f "$temp_dir/kabuti-autoscript/kabutiproxy_config.conf" ]; then
-        cp "$temp_dir/kabuti-autoscript/kabutiproxy_config.conf" "$DB_DIR/"
-    fi
+    chmod 600 "$DB_FILE" 2>/dev/null || true
+    for sub_dir in ssl dnstt bandwidth; do
+        if [ -d "$temp_dir/kabuti-autoscript/$sub_dir" ]; then
+            cp -r "$temp_dir/kabuti-autoscript/$sub_dir" "$DB_DIR/"
+        fi
+    done
+    for cfg_name in dns_info.conf dnstt_info.conf kabutiproxy_config.conf resellers.db nodes.json strikes.conf; do
+        if [ -f "$temp_dir/kabuti-autoscript/$cfg_name" ]; then
+            cp "$temp_dir/kabuti-autoscript/$cfg_name" "$DB_DIR/"
+            chmod 600 "$DB_DIR/$cfg_name" 2>/dev/null || true
+        fi
+    done
     
     echo -e "${C_BLUE}⚙️ Re-synchronizing system accounts with the restored database...${C_RESET}"
     ensure_kabuti_autoscript_system_group
     
-    while IFS=: read -r user pass expiry limit; do
-        echo "Processing user: ${C_YELLOW}$user${C_RESET}"
+    while IFS=: read -r user pass expiry limit _rest; do
+        [[ -z "$user" || "$user" == \#* ]] && continue
+        _is_valid_username "$user" || continue
+        echo -e "Processing user: ${C_YELLOW}$user${C_RESET}"
         if ! id "$user" &>/dev/null; then
             echo " - User does not exist in system. Creating..."
             useradd -m -s /usr/sbin/nologin "$user"
@@ -2205,9 +2323,13 @@ restore_user_data() {
         usermod -aG "$FF_USERS_GROUP" "$user" 2>/dev/null
         echo " - Setting password..."
         echo "$user:$pass" | chpasswd
-        echo " - Setting expiration to $expiry..."
-        chage -E "$expiry" "$user"
-        echo " - Connection limit is $limit (enforced by PAM)"
+        if [[ -n "$expiry" && "$expiry" != "Never" ]]; then
+            echo " - Setting expiration to $expiry..."
+            chage -E "$expiry" "$user"
+        else
+            chage -E -1 "$user" 2>/dev/null || true
+        fi
+        echo " - Connection limit is ${limit:-1} (enforced by limiter)"
     done < "$DB_FILE"
     rm -rf "$temp_dir"
     echo -e "\n${C_GREEN}✅ SUCCESS: User data restore completed.${C_RESET}"
@@ -2228,21 +2350,24 @@ _enable_banner_in_sshd_config() {
 
 _restart_ssh() {
     echo -e "\n${C_BLUE}🔄 Restarting SSH service to apply changes...${C_RESET}"
-    local ssh_service_name=""
-    if [ -f /lib/systemd/system/sshd.service ]; then
-        ssh_service_name="sshd.service"
-    elif [ -f /lib/systemd/system/ssh.service ]; then
-        ssh_service_name="ssh.service"
-    else
-        echo -e "${C_RED}❌ Could not find sshd.service or ssh.service. Cannot restart SSH.${C_RESET}"
+    if command -v sshd &>/dev/null && ! sshd -t 2>/dev/null; then
+        echo -e "${C_RED}❌ sshd configuration check ('sshd -t') failed. Refusing to restart SSH to prevent lockout.${C_RESET}"
         return 1
     fi
+    local ssh_service_name=""
+    if systemctl list-unit-files ssh.service 2>/dev/null | grep -q '^ssh\.service' || [ -f /lib/systemd/system/ssh.service ] || [ -f /usr/lib/systemd/system/ssh.service ]; then
+        ssh_service_name="ssh.service"
+    elif systemctl list-unit-files sshd.service 2>/dev/null | grep -q '^sshd\.service' || [ -f /lib/systemd/system/sshd.service ] || [ -f /usr/lib/systemd/system/sshd.service ]; then
+        ssh_service_name="sshd.service"
+    fi
 
-    systemctl restart "${ssh_service_name}"
-    if [ $? -eq 0 ]; then
+    if [[ -n "$ssh_service_name" ]] && systemctl restart "${ssh_service_name}" 2>/dev/null; then
         echo -e "${C_GREEN}✅ SSH service ('${ssh_service_name}') restarted successfully.${C_RESET}"
+    elif systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null; then
+        echo -e "${C_GREEN}✅ SSH service restarted successfully.${C_RESET}"
     else
-        echo -e "${C_RED}❌ Failed to restart SSH service ('${ssh_service_name}'). Please check 'journalctl -u ${ssh_service_name}' for errors.${C_RESET}"
+        echo -e "${C_RED}❌ Failed to restart SSH service. Please check 'journalctl -u ssh -u sshd' for errors.${C_RESET}"
+        return 1
     fi
 }
 
@@ -3657,7 +3782,7 @@ uninstall_kabuti_proxy() {
     rm -f "$KABUTIPROXY_SERVICE_FILE"
     systemctl daemon-reload
     echo -e "${C_GREEN}🗑️ Removing binary and config files...${C_RESET}"
-    rm -f "$KABUTIPROXY_BINARY"
+    rm -f "$KABUTIPROXY_BINARY" "${KABUTIPROXY_BINARY}.bak"
     rm -f "$KABUTIPROXY_CONFIG_FILE"
     echo -e "${C_GREEN}✅ Kabuti Proxy has been uninstalled successfully.${C_RESET}"
 }
@@ -4652,7 +4777,7 @@ uninstall_web_panel() {
     systemctl stop kabuti-autoscript-panel &>/dev/null
     systemctl disable kabuti-autoscript-panel &>/dev/null
     rm -f "$PANEL_SERVICE_FILE"
-    rm -f "$PANEL_SCRIPT"
+    rm -f "$PANEL_SCRIPT" "${PANEL_SCRIPT}.bak"
     rm -rf "$PANEL_HTML_DIR"
     rm -f "$PANEL_CONF"
     systemctl daemon-reload
@@ -4729,7 +4854,7 @@ change_panel_credentials() {
     if [[ -z "$new_secret" ]]; then
         new_secret="${PANEL_SECRET:-panel_$(tr -dc 'a-z0-9' < /dev/urandom | head -c 8)}"
     fi
-    new_secret=$(echo "$new_secret" | sed 's/^\///')
+    new_secret=$(echo "$new_secret" | sed 's|^/*||; s|/*$||')
     if [[ -z "$new_port" ]]; then
         new_port="$current_port"
     fi
@@ -5016,7 +5141,11 @@ uninstall_script() {
             cp -f "$latest_bak" /etc/ssh/sshd_config
             chmod 600 /etc/ssh/sshd_config
             echo -e "${C_GREEN}Restored /etc/ssh/sshd_config from $(basename "$latest_bak").${C_RESET}"
+        else
+            disable_static_ssh_banner_in_sshd_config
         fi
+    else
+        disable_static_ssh_banner_in_sshd_config
     fi
     if sshd -t 2>/dev/null; then
         systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
@@ -5031,7 +5160,7 @@ uninstall_script() {
     rm -rf "$BADVPN_BUILD_DIR" "$UDP_CUSTOM_DIR" "$DB_DIR"
     local menu_path
     menu_path=$(command -v menu 2>/dev/null || echo "/usr/local/bin/menu")
-    rm -f "$menu_path" "${menu_path}.bak" "${PANEL_SCRIPT}.bak" "${PANEL_HTML_FILE}.bak" "${BOT_SCRIPT}.bak"
+    rm -f "$menu_path" "${menu_path}.bak" "${PANEL_SCRIPT}.bak" "${PANEL_HTML_FILE}.bak" "${BOT_SCRIPT}.bak" "${KABUTIPROXY_BINARY}.bak"
 
     echo -e "\n${C_GREEN}╭────────────────────────────────────────────────────────╮${C_RESET}"
     echo -e "${C_GREEN}│  Kabuti Autoscript has been uninstalled cleanly.       │${C_RESET}"
@@ -5096,24 +5225,32 @@ create_trial_account() {
     esac
     
     # Username
-    local rand_suffix=$(tr -dc 'a-z0-9' < /dev/urandom | head -c 5)
+    local rand_suffix
+    rand_suffix=$(tr -dc 'a-z0-9' < /dev/urandom | head -c 5)
     local default_username="trial_${rand_suffix}"
     read -p "👤 Username [${default_username}]: " username
     username=${username:-$default_username}
+    if ! _is_valid_username "$username"; then
+        echo -e "\n${C_RED}❌ Error: Username must be 3-32 characters (letters, numbers, underscore only).${C_RESET}"; return
+    fi
     
-    if id "$username" &>/dev/null || grep -q "^$username:" "$DB_FILE"; then
+    if id "$username" &>/dev/null || db_has_user "$username"; then
         echo -e "\n${C_RED}❌ Error: User '$username' already exists.${C_RESET}"; return
     fi
     
     # Password
-    local password=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 8)
+    local password
+    password=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 8)
     read -p "🔑 Password [${password}]: " custom_pass
     password=${custom_pass:-$password}
+    if ! _is_valid_password "$password"; then
+        echo -e "\n${C_RED}❌ Error: Password cannot contain ':' or exceed 128 characters.${C_RESET}"; return
+    fi
     
     # Connection limit
     read -p "📶 Connection limit [1]: " limit
     limit=${limit:-1}
-    if ! [[ "$limit" =~ ^[0-9]+$ ]]; then echo -e "\n${C_RED}❌ Invalid number.${C_RESET}"; return; fi
+    if ! [[ "$limit" =~ ^[0-9]+$ ]] || (( limit < 1 || limit > 100 )); then echo -e "\n${C_RED}❌ Invalid connection limit (1-100).${C_RESET}"; return; fi
     
     # Bandwidth limit
     read -p "📦 Bandwidth limit in GB (0 = unlimited) [0]: " bandwidth_gb
@@ -5123,7 +5260,7 @@ create_trial_account() {
     # Calculate expiry
     local expire_date
     if [[ "$duration_hours" -ge 24 ]]; then
-        local days=$((duration_hours / 24))
+        local days=$(( (duration_hours + 23) / 24 ))
         expire_date=$(date -d "+$days days" +%Y-%m-%d)
     else
         # For sub-day durations, set expiry to tomorrow to be safe (at job does the real cleanup)
@@ -5138,7 +5275,7 @@ create_trial_account() {
     usermod -aG "$FF_USERS_GROUP" "$username" 2>/dev/null
     echo "$username:$password" | chpasswd
     chage -E "$expire_date" "$username"
-    echo "$username:$password:$expire_date:$limit:$bandwidth_gb:trial" >> "$DB_FILE"
+    echo "$username:$password:$expire_date:$limit:$bandwidth_gb:0:trial:admin" >> "$DB_FILE"
     
     # Schedule auto-cleanup via 'at'
     echo "$TRIAL_CLEANUP_SCRIPT $username" | at now + ${duration_hours} hours 2>/dev/null
@@ -5234,7 +5371,9 @@ bulk_create_users() {
     echo -e "${C_BOLD}${C_PURPLE}--- 👥 Bulk Create Users ---${C_RESET}"
     
     read -p "👉 Enter username prefix (e.g., 'user'): " prefix
-    if [[ -z "$prefix" ]]; then echo -e "\n${C_RED}❌ Prefix cannot be empty.${C_RESET}"; return; fi
+    if [[ -z "$prefix" || ! "$prefix" =~ ^[a-zA-Z0-9_]{2,24}$ ]]; then
+        echo -e "\n${C_RED}❌ Prefix must be 2-24 characters (letters, numbers, underscore only).${C_RESET}"; return
+    fi
     
     read -p "🔢 How many users to create? " count
     if ! [[ "$count" =~ ^[0-9]+$ ]] || [[ "$count" -lt 1 ]] || [[ "$count" -gt 100 ]]; then
@@ -5243,11 +5382,11 @@ bulk_create_users() {
     
     read -p "🗓️ Account duration (in days) [30]: " days
     days=${days:-30}
-    if ! [[ "$days" =~ ^[0-9]+$ ]]; then echo -e "\n${C_RED}❌ Invalid number.${C_RESET}"; return; fi
+    if ! [[ "$days" =~ ^[0-9]+$ ]] || (( days < 1 || days > 3650 )); then echo -e "\n${C_RED}❌ Invalid duration (1-3650 days).${C_RESET}"; return; fi
     
     read -p "📶 Connection limit per user [1]: " limit
     limit=${limit:-1}
-    if ! [[ "$limit" =~ ^[0-9]+$ ]]; then echo -e "\n${C_RED}❌ Invalid number.${C_RESET}"; return; fi
+    if ! [[ "$limit" =~ ^[0-9]+$ ]] || (( limit < 1 || limit > 100 )); then echo -e "\n${C_RED}❌ Invalid connection limit (1-100).${C_RESET}"; return; fi
     
     read -p "📦 Bandwidth limit in GB per user (0 = unlimited) [0]: " bandwidth_gb
     bandwidth_gb=${bandwidth_gb:-0}
@@ -5271,16 +5410,17 @@ bulk_create_users() {
     local created=0
     for ((i=1; i<=count; i++)); do
         local username="${prefix}${i}"
-        if id "$username" &>/dev/null || grep -q "^$username:" "$DB_FILE"; then
+        if id "$username" &>/dev/null || db_has_user "$username"; then
             echo -e "${C_RED}  ⚠️ Skipping '$username' — already exists${C_RESET}"
             continue
         fi
-        local password=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 8)
+        local password
+        password=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 8)
         useradd -m -s /usr/sbin/nologin "$username"
         usermod -aG "$FF_USERS_GROUP" "$username" 2>/dev/null
         echo "$username:$password" | chpasswd
         chage -E "$expire_date" "$username"
-        echo "$username:$password:$expire_date:$limit:$bandwidth_gb:$daily_bandwidth_gb:bulk" >> "$DB_FILE"
+        echo "$username:$password:$expire_date:$limit:$bandwidth_gb:$daily_bandwidth_gb:bulk:admin" >> "$DB_FILE"
         printf "  ${C_GREEN}%-20s${C_RESET} | ${C_YELLOW}%-15s${C_RESET} | ${C_CYAN}%-12s${C_RESET}\n" "$username" "$password" "$expire_date"
         created=$((created + 1))
     done
@@ -5749,7 +5889,7 @@ system_health_diagnostics() {
         while IFS=: read -r u _ exp _rest; do
             [[ -z "$u" || "$u" == \#* ]] && continue
             total_u=$((total_u + 1))
-            if [[ -f "$BANDWIDTH_DIR/${u}.conn_locked" || -f "$BANDWIDTH_DIR/${u}.daily_locked" ]]; then
+            if [[ -f "$BANDWIDTH_DIR/${u}.bw_locked" || -f "$BANDWIDTH_DIR/${u}.conn_locked" || -f "$BANDWIDTH_DIR/${u}.daily_locked" ]]; then
                 locked_u=$((locked_u + 1))
             fi
             if [[ -n "$exp" && "$exp" != "Never" ]]; then
@@ -6120,6 +6260,7 @@ safe_updater_menu() {
             menu_bin=$(command -v menu || echo "/usr/local/bin/menu")
             cp -f "$menu_bin" "${menu_bin}.bak" 2>/dev/null || true
             install -m 0755 "$tmpd/menu.sh" "$menu_bin"
+            "$menu_bin" --sync-runtime >/dev/null 2>&1 || true
 
             if [ -f "$PANEL_SCRIPT" ]; then
                 if curl -fsSL "$PANEL_REPO_BASE/panel.py" -o "$tmpd/panel.py" \
@@ -6164,6 +6305,7 @@ safe_updater_menu() {
             menu_bin=$(command -v menu || echo "/usr/local/bin/menu")
             if [ -f "${menu_bin}.bak" ]; then
                 install -m 0755 "${menu_bin}.bak" "$menu_bin"
+                "$menu_bin" --sync-runtime >/dev/null 2>&1 || true
                 echo -e "${C_GREEN}✅ Rolled back $menu_bin from backup.${C_RESET}"
             else
                 echo -e "${C_YELLOW}No menu.bak found.${C_RESET}"
@@ -6227,10 +6369,29 @@ telegram_bot_menu() {
                     press_enter; continue
                 fi
                 chmod +x "$BOT_SCRIPT"
-                local bot_panel_port
+                local bot_panel_port existing_bot_key="" input_api_key=""
                 bot_panel_port=$(_get_panel_port)
+                if [ -f "$BOT_CONF" ]; then
+                    existing_bot_key=$(awk -F= '/^PANEL_API_KEY=/{v=$2; gsub(/^["'\'']|["'\'']$/, "", v); print v; exit}' "$BOT_CONF" 2>/dev/null)
+                fi
                 GENERATED_API_KEY=""
-                generate_panel_api_key_cli
+                if [[ -n "$existing_bot_key" ]]; then
+                    read -r -p "👉 Panel API Key [Enter=keep existing, 'new'=rotate, or paste kbt_...]: " input_api_key
+                    if [[ -z "$input_api_key" ]]; then
+                        GENERATED_API_KEY="$existing_bot_key"
+                    elif [[ "$input_api_key" == "new" ]]; then
+                        generate_panel_api_key_cli
+                    else
+                        GENERATED_API_KEY="$input_api_key"
+                    fi
+                else
+                    read -r -p "👉 Panel API Key [Enter=generate new, or paste existing kbt_...]: " input_api_key
+                    if [[ -n "$input_api_key" ]]; then
+                        GENERATED_API_KEY="$input_api_key"
+                    else
+                        generate_panel_api_key_cli
+                    fi
+                fi
                 cat > "$BOT_CONF" <<EOF
 BOT_TOKEN="$bot_tok"
 ADMIN_IDS="$bot_admins"
@@ -6309,7 +6470,7 @@ for aid in cfg.get("ADMIN_IDS", "").replace(" ", "").split(","):
             5)
                 systemctl stop kabuti-autoscript-bot &>/dev/null || true
                 systemctl disable kabuti-autoscript-bot &>/dev/null || true
-                rm -f "$BOT_SERVICE_FILE" "$BOT_SCRIPT" "$BOT_CONF"
+                rm -f "$BOT_SERVICE_FILE" "$BOT_SCRIPT" "${BOT_SCRIPT}.bak" "$BOT_CONF"
                 systemctl daemon-reload
                 echo -e "${C_GREEN}✅ Telegram Bot uninstalled.${C_RESET}"
                 press_enter
@@ -6469,8 +6630,10 @@ EOF
                 read -r -p "Username to reset strikes: " rs_u
                 if [[ -n "$rs_u" ]] && db_has_user "$rs_u"; then
                     rm -f "$BANDWIDTH_DIR/${rs_u}.strikes" "$BANDWIDTH_DIR/${rs_u}.strike_until" "$BANDWIDTH_DIR/${rs_u}.strike_banned"
-                    usermod -U "$rs_u" &>/dev/null || true
-                    echo -e "${C_GREEN}Strikes cleared & '$rs_u' unlocked.${C_RESET}"
+                    if [[ ! -f "$BANDWIDTH_DIR/${rs_u}.bw_locked" && ! -f "$BANDWIDTH_DIR/${rs_u}.daily_locked" && ! -f "$BANDWIDTH_DIR/${rs_u}.conn_locked" ]]; then
+                        usermod -U "$rs_u" &>/dev/null || true
+                    fi
+                    echo -e "${C_GREEN}Strikes cleared for '$rs_u'.${C_RESET}"
                 else
                     echo -e "${C_RED}User not found.${C_RESET}"
                 fi
@@ -6554,6 +6717,10 @@ main_menu() {
 
 if [[ "${1:-}" == "--install-setup" ]]; then
     initial_setup
+    exit 0
+fi
+if [[ "${1:-}" == "--sync-runtime" ]]; then
+    sync_runtime_components_if_needed
     exit 0
 fi
 if [[ "${1:-}" == "--uninstall" ]]; then
