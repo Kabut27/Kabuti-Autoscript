@@ -1,114 +1,80 @@
 <div align="center">
-  <img src="https://img.shields.io/badge/Kabuti-Autoscript-blue?style=for-the-badge&logo=shield" alt="Kabuti Autoscript" />
-  <h1>🛡️ Kabuti Autoscript v1.3.0</h1>
-  <p><b>The ultimate, lightning-fast, and beautiful terminal UI manager for VPN tunneling, protocol deployments, and advanced user administration on Linux servers.</b></p>
-  
-  <a href="https://github.com/Kabut27/Kabuti-Autoscript/releases">
-    <img src="https://img.shields.io/github/v/release/Kabut27/Kabuti-Autoscript?style=flat-square&color=success" alt="Latest Release">
+  <h1>🛡️ Kabuti Autoscript</h1>
+  <p><b>Fast, clean SSH/VPN manager for Linux VPS — CLI menu, Web Panel, Multi-Node API, Telegram Bot &amp; Go Proxy.</b></p>
+
+  <a href="https://github.com/Kabut27/Kabuti-Autoscript/actions">
+    <img src="https://img.shields.io/github/actions/workflow/status/Kabut27/Kabuti-Autoscript/ci.yml?style=flat-square&label=CI" alt="CI">
   </a>
-  <img src="https://img.shields.io/badge/platform-linux-lightgrey?style=flat-square" alt="Platform">
-  <img src="https://img.shields.io/badge/bash-%3E%3D4.0-yellow?style=flat-square&logo=gnu-bash" alt="Bash">
+  <img src="https://img.shields.io/badge/version-v1.3.0-blue?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian-lightgrey?style=flat-square" alt="Platform">
+  <img src="https://img.shields.io/badge/proxy-Go%20(amd64%20%2F%20arm64)-00ADD8?style=flat-square" alt="Go Proxy">
   <a href="https://t.me/esimtzbot">
-    <img src="https://img.shields.io/badge/Telegram-Channel-blue?style=flat-square&logo=telegram" alt="Telegram">
+    <img src="https://img.shields.io/badge/Telegram-%40esimtzbot-26A5E4?style=flat-square&logo=telegram" alt="Telegram">
   </a>
 </div>
 
 ---
 
-## ✨ Why Kabuti Autoscript?
+## Quick Start
 
-Kabuti Autoscript is built with an **obsessive focus on speed, fluidity, and aesthetics**. We took the traditional chunky script and refined it into a gorgeous, highly responsive, and relentlessly efficient terminal experience.
-
-Whether you're managing 5 users or 500, deploying complex protocols, or locking down your server traffic—you can do it all in seconds, with zero frustration.
-
----
-
-## 🚀 Installation
-
-It takes less than a minute to deploy the complete Kabuti Autoscript on your fresh VPS. Choose the installation method that works best for you:
-
-### Primary Method (Recommended)
+### Install
 ```bash
-curl -L -o install.sh "https://raw.githubusercontent.com/Kabut27/Kabuti-Autoscript/main/install.sh" && chmod +x install.sh && sudo ./install.sh && rm install.sh
+curl -fsSL -o install.sh "https://raw.githubusercontent.com/Kabut27/Kabuti-Autoscript/main/install.sh" && chmod +x install.sh && sudo ./install.sh && rm -f install.sh
 ```
+Run `menu` anytime after installation.
 
-*(Once installed, simply type `menu` in your terminal to launch the interface!)*
+### Update
+From the menu: **`[26] Updater / Rollback` → `[1]`** (updates `menu`, Web Panel, Telegram Bot, and `kabutiproxy` with automatic `.bak` rollback).
 
-### Easy Uninstall (Script, Services & Optional Packages)
-From the menu, choose **`[99] Uninstall Kabuti`** (Quick, Full with packages/users, or Backup + Uninstall), or run:
-```bash
-sudo menu --uninstall
-```
-Standalone uninstall (even if `menu` was removed):
+### Uninstall
+From the menu: **`[99] Uninstall Kabuti`**, or standalone:
 ```bash
 curl -fsSL -o uninstall.sh "https://raw.githubusercontent.com/Kabut27/Kabuti-Autoscript/main/uninstall.sh" && sudo bash uninstall.sh && rm -f uninstall.sh
 ```
 
 ---
 
-## 🌟 Elite Features
+## What's Inside
 
-### 👤 Hyper-Optimized User Management
-* **Batch Operations Engine:** Delete, Lock, Unlock, or Renew multiple users simultaneously. You can type `1 3 5` or ranges like `1-4` to execute massive operations in the blink of an eye.
-* **Smart UI Selection:** Automatically detects your user count. If you have fewer than 15 active users, it dynamically skips the search prompt to save you keystrokes.
-* **Agile Creation:** Bulk string generation with instant preset defaults (`Enter` for 30 Days, unlimited Bandwidth, 1 Device Connection).
-* **Temporary Trial Accounts:** Instantly spin up self-destructing trial accounts spanning 1, 2, 6, 12, or 24 hours (powered autonomously by the `at` daemon).
-
-### 🛠️ One-Click VPN & Protocol Deployers
-Easily spin up entire tunneling infrastructures onto your server without touching a single complex config file.
-* **BadVPN (UDP Gateway):** Optimize gaming and tunneling packets.
-* **UDP Custom:** Manage customizable UDP bypasses.
-* **SSL Tunnels:** HAProxy payload routing on port 444.
-* **Nginx Reverse Proxy:** Full HTTP/HTTPS webserver installer, featuring **Auto-Certbot integration** for free SSL certificates.
-* **DNSTT (SlowDNS):** Bypass heavy firewalls through port 53 DNS records.
-* **Kabuti Proxy:** Clean, static Go async TCP/WebSocket SSH tunnel proxy (`amd64` & `arm64`, full source in [`proxy/`](proxy/)) with custom header `x-kabuti-backend-port`, loopback-only SSRF protection, optional `--allowed-ports`, connection cap, idle/header timeouts, RFC 6455 WebSocket upgrade, and `/healthz` endpoint.
-* **ZiVPN (UDP):** Accelerated custom UDP handling.
-* **3X-UI / X-UI Web Panel:** One-click installer with a chooser menu — 3X-UI (recommended) or legacy X-UI.
-
-### 🌐 Hardened Web Control Panel & Diagnostics
-* **Security Hardened:** Salted `scrypt` password hashing (no plaintext admin password stored), per-IP login rate limiting (`429`), security headers, `HttpOnly; SameSite=Lax` cookies, and safe subprocess execution.
-* **Audit Logging & CSV Export:** Track admin/reseller actions via the Settings Audit Log viewer and export managed accounts safely to CSV or JSON.
-* **Smart Filtering & Bandwidth Reset:** Filter accounts by `All`, `Online`, `Active`, `Locked`, or `Expired`, and reset bandwidth limits in one click.
-* **System Health Check & Ops Tools:** Built-in CLI diagnostics (`[22]`), Live Sessions viewer & Kick (`[23]`), Fail2Ban SSH Guard (`[24]`), TCP BBR + FD Tuning (`[25]`), Safe Self-Updater with SHA-256 & Rollback (`[26]`), and Telegram Bot (`[27]`) — plus unauthenticated `/api/health`.
-* **Caddy / Existing-Nginx & 3X-UI Friendly:** Conflict detection prevents HAProxy/Nginx from overwriting an existing Caddy or Nginx setup. Use Protocol Manager `[16]` to generate ready-to-paste Caddyfile / Nginx snippets for Kabuti Proxy, Web Panel, and your own 3X-UI backend, and `[17]` to tune Kabuti Proxy settings & view live `/healthz` stats.
-* **REST API & Full-Control Telegram Admin Bot (`v1.3.0`):** Pure-stdlib bot ([`bot/kabuti_bot.py`](bot/kabuti_bot.py)) with inline `editMessageText` UI, 5-step Create User wizard, paginated/filtered Users browser, Search (`/find`), per-user control card (renew `+7d/+30d`, reset pass, device limit, BW limit, reset BW, reset strikes, lock/unlock, kick, customer card with Kabuti Proxy payload, 2-step delete confirm), Resellers & Services restart control, quick trial picker, `/bulk`, daily expiry digest, auto-backups, and alerts. Authenticated via `Authorization: Bearer kbt_...` (`scrypt`-hashed). See [`docs/API.md`](docs/API.md).
-* **Multi-Server / Multi-Location Node Manager (`[21] → [8]`, Web Panel Settings, `/nodes`):** Register multiple Kabuti VPS nodes using each node's `kbt_...` API key, inspect live online/users/RAM status, and switch your Telegram bot's active target node (`/node <id|local>`) to manage users across all servers from one chat. Remote actions proxy securely through the local panel with audit logging.
-* **Smart Multi-Login Strike System (`[28]`, Web Panel Settings, `/strikes`):** Graduated anti-sharing enforcement with configurable window, temp-lock duration, and ban threshold — Strike 1 kicks excess sessions + logs warning, Strike 2+ temp-locks (auto-unlocks after cooldown), Threshold+ permanently auto-locks with instant Telegram alert.
-
-### 📊 Advanced Quotas & Network Safety
-* **Strict Bandwidth Limiting:** Assign gigabyte allowances (e.g., 50GB) upon creation. Background services will safely and automatically lock users who exceed their usage.
-* **Active Connection Limits:** Ensure nobody shares their account by enforcing strict concurrent session limits. 
-* **Live Traffic Monitor:** Check high-speed Bash network tracking (or install `vnstat` for persistent metrics).
-* **Anti-Torrent Guard:** Deploy stateful iptables payload inspection to permanently drop `BitTorrent` data, protecting your host from abuse complaints.
-
-### 🎨 Beautiful SSH Customization
-* **Dynamic Login Banners:** Kabuti Autoscript overrides the default SSH `sshd_config` to inject an intelligent script. 
-* When your users connect via an HTTP injector or SSH tunnel app, they are greeted by a beautiful customized text box detailing their exact:
-  * Expiry Date
-  * Quota Remaining
-  * Real-Time Active Connections
-
-### 💾 Backup & Restore Stability
-* Automatically collect your payload records, user databases, TLS certificates, and bandwidth usage statistics into single portable `.tar.gz` archives. Restore entire businesses onto a new server with one menu click.
+| Component | Description |
+| :--- | :--- |
+| **CLI Menu (`menu.sh`)** | 58-column mobile-friendly UI for users, trials, bulk create, limits, bandwidth, backups, Fail2Ban (`[24]`), BBR tuning (`[25]`), and diagnostics (`[22]`). |
+| **Kabuti Proxy (`proxy/`)** | Static Go async TCP/WebSocket SSH proxy (`amd64` & `arm64`) with `x-kabuti-backend-port`, loopback-only SSRF guard, partial payload support, and `/healthz`. |
+| **Web Control Panel (`panel/`)** | Hardened Python stdlib panel with `scrypt` auth, editable port & localhost bind, live sessions/kick, resellers, audit log, CSV export, and REST API (`kbt_...`). |
+| **Multi-Node Manager** | Link multiple Kabuti VPS servers via API key and switch between them directly from the Web Panel (`Server:` bar) or Telegram Bot (`/nodes`, `/node <id\|local>`). |
+| **Smart Multi-Login Strikes** | Graduated anti-sharing (`[28]` / `/strikes`): Strike 1 kicks excess + logs warning, Strike 2+ temp-locks (auto-unlocks), Threshold+ auto-bans + Telegram alert. |
+| **Telegram Bot (`bot/`)** | Full inline control center (`[27]`): 5-step user wizard, customer cards, search, renew, limits, kick, resellers, service restarts, alerts & auto-backups. |
+| **Protocols & 3X-UI** | BadVPN, UDP Custom, ZiVPN, DNSTT, HAProxy Edge + Nginx (with Caddy/Nginx conflict guard & snippet generator), and 3X-UI chooser. |
 
 ---
 
-### ⚙️ Free Domain (deSEC) Setup
-The default deSEC domain is configured as `sshscript.rayoo.uk`. To enable automated DNS creation/deletion (Free Domain & DNSTT), configure your API token securely outside the repository:
-```bash
-echo 'DESEC_TOKEN="YOUR_DESEC_TOKEN"' > /etc/kabuti-autoscript/desec.conf && chmod 600 /etc/kabuti-autoscript/desec.conf
+## Configuration Notes
+
+- **deSEC Free Domain (`sshscript.rayoo.uk`):** Keep your token outside the repo:
+  ```bash
+  echo 'DESEC_TOKEN="YOUR_TOKEN"' > /etc/kabuti-autoscript/desec.conf && chmod 600 /etc/kabuti-autoscript/desec.conf
+  ```
+- **REST API & Multi-Node:** Generate an admin key via `menu → [21] → [6]` or Panel `Settings → REST API Key`. Full docs in [`docs/API.md`](docs/API.md).
+- **Caddy / Existing Nginx & 3X-UI:** Use `Protocol Manager → [16]` to print ready-to-paste reverse-proxy snippets without overwriting your existing setup.
+
+---
+
+## Project Layout
+
+```text
+├── install.sh       # One-command installer
+├── uninstall.sh     # Standalone uninstaller
+├── menu.sh          # Main terminal manager & background limiter
+├── proxy/           # Kabuti Proxy Go source + tests (builds amd64/arm64)
+├── panel/           # Web Control Panel (panel.py + index.html)
+├── bot/             # Telegram Admin Bot (kabuti_bot.py + tests)
+├── docs/API.md      # REST API reference
+└── CHANGELOG.md     # Release history
 ```
 
 ---
 
-## 💬 Community & Support
+## Support & License
 
-* **Telegram:** [@esimtzbot](https://t.me/esimtzbot) - Join for updates and support!
-* **License:** Released under the [MIT License](LICENSE).
-
----
-
-<div align="center">
-  <b>Built by Kabuti Autoscript</b><br>
-  <i>"Fast configuration, Secure tunneling, Beautiful interfaces."</i>
-</div>
+- **Telegram:** [@esimtzbot](https://t.me/esimtzbot)
+- **License:** [MIT](LICENSE)
