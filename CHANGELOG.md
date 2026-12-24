@@ -2,6 +2,12 @@
 
 All notable changes to **Kabuti Autoscript** are documented in this file.
 
+## [1.2.0] - 2026-12-24
+### Added
+- **Editable Web Panel Port:** Choose custom port on install (`[21] → [1]`) or edit it anytime in `[21] → [4] Change Credentials / Port`. Syncs `PANEL_PORT` across `panel.conf`, `kabuti-autoscript-panel.service`, firewall, and `telegram.conf` (`PANEL_URL`), and exposes `panel_port` in `GET /api/settings` & Settings UI.
+- **Full-Control Telegram Admin Bot (`v1.2.0`):** Upgraded to inline `editMessageText` navigation, `setMyCommands` autocomplete, 5-step Create User wizard with Auto Generate password & ready-to-forward Customer Card (auto-filled domain/IP, Kabuti Proxy port, and `x-kabuti-backend-port: 22` payload), paginated/filtered Users browser (`All/Online/Locked/Exp`), Search (`/find`), full per-user control card (`+7d/+30d`, Reset Pass, Devices, BW Limit, Reset BW, Lock/Unlock, Kick, Customer Card, 2-step Delete confirm), `/bulk`, Quick Trial picker, Resellers manager (`+1/+5/+10` credits, toggle, delete confirm), Services restart menu, and daily expiry-soon digest alert.
+- **Dashboard Metadata:** Added `domain` and `proxy_ports` to `GET /api/dashboard` and `user_edit` audit event in `PUT /api/users/{username}`.
+
 ## [1.1.0] - 2026-12-24
 ### Added
 - **REST API Key Auth:** `POST /api/settings/api-key` and CLI (`[21] → [6]`) generate/rotate `kbt_...` admin keys stored as salted `scrypt` hashes, accepted via `Authorization: Bearer` or `X-API-Key`. Full reference in `docs/API.md`.

@@ -1,6 +1,6 @@
 #!/bin/bash
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
-APP_VERSION="1.1.0"
+APP_VERSION="1.2.0"
 
 case "${1:-}" in
     --version|-v)
@@ -4391,6 +4391,51 @@ protocol_menu() {
 # --- Web Control Panel Functions ---
 # ====================================================================
 
+_get_panel_port() {
+    local p="$PANEL_PORT"
+    if [ -f "$PANEL_CONF" ]; then
+        local conf_p
+        conf_p=$(grep -E '^PANEL_PORT=' "$PANEL_CONF" 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d "\"'")
+        if [[ "$conf_p" =~ ^[0-9]+$ ]] && (( conf_p >= 1 && conf_p <= 65535 )); then
+            p="$conf_p"
+        fi
+    fi
+    echo "$p"
+}
+
+_write_panel_conf() {
+    local u="$1" ph="$2" ah="$3" bind="$4" port="$5" sec="$6" name="$7" logo="$8"
+    cat > "$PANEL_CONF" <<-PEOF
+PANEL_USER="$u"
+PANEL_PASS_HASH='$ph'
+PANEL_API_KEY_HASH='$ah'
+PANEL_BIND="$bind"
+PANEL_PORT="$port"
+PANEL_SECRET="$sec"
+PANEL_NAME="$name"
+PANEL_LOGO="$logo"
+PEOF
+    chmod 600 "$PANEL_CONF"
+}
+
+_sync_panel_port_services() {
+    local new_port="$1"
+    if [ -f "$PANEL_SERVICE_FILE" ]; then
+        if grep -q '^Environment=PANEL_PORT=' "$PANEL_SERVICE_FILE"; then
+            sed -i "s/^Environment=PANEL_PORT=.*/Environment=PANEL_PORT=${new_port}/" "$PANEL_SERVICE_FILE"
+        else
+            sed -i "/^\[Install\]/i Environment=PANEL_PORT=${new_port}" "$PANEL_SERVICE_FILE"
+        fi
+        systemctl daemon-reload
+    fi
+    if [ -f "$BOT_CONF" ]; then
+        if grep -q '^PANEL_URL=' "$BOT_CONF"; then
+            sed -i "s|^PANEL_URL=.*|PANEL_URL=\"http://127.0.0.1:${new_port}\"|" "$BOT_CONF"
+        fi
+        systemctl is-active --quiet kabuti-autoscript-bot 2>/dev/null && systemctl restart kabuti-autoscript-bot &>/dev/null || true
+    fi
+}
+
 install_web_panel() {
     clear; show_banner
     echo -e "${C_BOLD}${C_PURPLE}--- 🌐 Installing Web Control Panel ---${C_RESET}"
@@ -4408,6 +4453,14 @@ install_web_panel() {
         ff_pkg_install python3 || { echo -e "${C_RED}❌ Failed to install python3.${C_RESET}"; return; }
     fi
     
+    read -r -p "👉 Enter Web Panel port [$PANEL_PORT]: " chosen_port
+    chosen_port="${chosen_port:-$PANEL_PORT}"
+    if ! [[ "$chosen_port" =~ ^[0-9]+$ ]] || (( chosen_port < 1 || chosen_port > 65535 )); then
+        echo -e "${C_RED}❌ Invalid port '$chosen_port'. Must be 1-65535.${C_RESET}"
+        return
+    fi
+    PANEL_PORT="$chosen_port"
+
     echo -e "${C_BLUE}🔎 Checking if port $PANEL_PORT is available...${C_RESET}"
     check_and_free_ports "$PANEL_PORT" || return
     check_and_open_firewall_port "$PANEL_PORT" tcp || return
@@ -4442,15 +4495,7 @@ install_web_panel() {
     fi
     
     # Save credentials (hashed with salted scrypt; no plaintext password stored)
-    cat > "$PANEL_CONF" <<-PEOF
-PANEL_USER="$panel_user"
-PANEL_PASS_HASH='$panel_pass_hash'
-PANEL_SECRET="$panel_secret"
-PANEL_BIND="0.0.0.0"
-PANEL_NAME="Kabuti Autoscript"
-PANEL_LOGO="🛡️"
-PEOF
-    chmod 600 "$PANEL_CONF"
+    _write_panel_conf "$panel_user" "$panel_pass_hash" "" "0.0.0.0" "$PANEL_PORT" "$panel_secret" "Kabuti Autoscript" "🛡️"
     
     # Create systemd service
     cat > "$PANEL_SERVICE_FILE" <<-SEOF
@@ -4536,6 +4581,9 @@ show_panel_credentials() {
     fi
     
     source "$PANEL_CONF"
+    local active_port active_bind
+    active_port=$(_get_panel_port)
+    active_bind="${PANEL_BIND:-0.0.0.0}"
     local server_ip secret_suffix
     server_ip=$(curl -s -4 --max-time 3 icanhazip.com 2>/dev/null || echo "YOUR_SERVER_IP")
     secret_suffix=""
@@ -4546,7 +4594,8 @@ show_panel_credentials() {
     echo -e "\n${C_GREEN}=====================================================${C_RESET}"
     echo -e "${C_GREEN}         🌐 Web Panel Credentials                    ${C_RESET}"
     echo -e "${C_GREEN}=====================================================${C_RESET}"
-    echo -e "\n${C_CYAN}  🌐 Panel URL:${C_RESET}    ${C_YELLOW}http://${server_ip}:${PANEL_PORT}${secret_suffix}${C_RESET}"
+    echo -e "\n${C_CYAN}  🌐 Panel URL:${C_RESET}    ${C_YELLOW}http://${server_ip}:${active_port}${secret_suffix}${C_RESET}"
+    echo -e "${C_CYAN}  🔌 Port / Bind:${C_RESET}  ${C_YELLOW}${active_port} (${active_bind})${C_RESET}"
     echo -e "${C_CYAN}  👤 Username:${C_RESET}     ${C_YELLOW}${PANEL_USER}${C_RESET}"
     if [[ -n "$PANEL_PASS_PLAIN" ]]; then
         echo -e "${C_CYAN}  🔑 Password:${C_RESET}     ${C_YELLOW}${PANEL_PASS_PLAIN}${C_RESET} ${C_DIM}(legacy plaintext — run option [4] to upgrade to scrypt)${C_RESET}"
@@ -4571,13 +4620,16 @@ change_panel_credentials() {
     fi
     
     clear; show_banner
-    echo -e "${C_BOLD}${C_PURPLE}--- 🔑 Change Web Panel Credentials & Secret Path ---${C_RESET}"
+    echo -e "${C_BOLD}${C_PURPLE}--- 🔑 Change Web Panel Credentials, Secret Path & Port ---${C_RESET}"
     show_panel_credentials
     
+    local current_port
+    current_port=$(_get_panel_port)
     echo ""
-    read -p "👉 Enter new username (or press Enter to keep current): " new_user
-    read -p "🔑 Enter new password (or press Enter to auto-generate): " new_pass
-    read -p "🔐 Enter new secret URL path (e.g., secret123, or press Enter to keep): " new_secret
+    read -r -p "👉 New username (Enter to keep current): " new_user
+    read -r -p "🔑 New password (Enter to auto-generate): " new_pass
+    read -r -p "🔐 New secret URL path (Enter to keep current): " new_secret
+    read -r -p "🔌 New port [$current_port] (Enter to keep current): " new_port
     
     source "$PANEL_CONF"
     
@@ -4592,6 +4644,17 @@ change_panel_credentials() {
         new_secret="${PANEL_SECRET:-panel_$(tr -dc 'a-z0-9' < /dev/urandom | head -c 8)}"
     fi
     new_secret=$(echo "$new_secret" | sed 's/^\///')
+    if [[ -z "$new_port" ]]; then
+        new_port="$current_port"
+    fi
+    if ! [[ "$new_port" =~ ^[0-9]+$ ]] || (( new_port < 1 || new_port > 65535 )); then
+        echo -e "${C_RED}❌ Invalid port '$new_port'. Must be 1-65535.${C_RESET}"
+        return
+    fi
+    if [[ "$new_port" != "$current_port" ]]; then
+        check_and_free_ports "$new_port" || return
+        check_and_open_firewall_port "$new_port" tcp || return
+    fi
     
     local new_hash existing_name existing_logo existing_bind existing_api_hash
     existing_name="${PANEL_NAME:-Kabuti Autoscript}"
@@ -4600,22 +4663,22 @@ change_panel_credentials() {
     existing_api_hash="${PANEL_API_KEY_HASH:-}"
     new_hash=$(python3 -c 'import hashlib,secrets,sys; p=sys.argv[1]; s=secrets.token_hex(16); print(f"scrypt${s}${hashlib.scrypt(p.encode(), salt=s.encode(), n=16384, r=8, p=1).hex()}")' "$new_pass")
     
-    cat > "$PANEL_CONF" <<-PEOF
-PANEL_USER="$new_user"
-PANEL_PASS_HASH='$new_hash'
-PANEL_API_KEY_HASH='$existing_api_hash'
-PANEL_BIND="$existing_bind"
-PANEL_SECRET="$new_secret"
-PANEL_NAME="$existing_name"
-PANEL_LOGO="$existing_logo"
-PEOF
-    chmod 600 "$PANEL_CONF"
+    _write_panel_conf "$new_user" "$new_hash" "$existing_api_hash" "$existing_bind" "$new_port" "$new_secret" "$existing_name" "$existing_logo"
+    _sync_panel_port_services "$new_port"
+    PANEL_PORT="$new_port"
     
     systemctl restart kabuti-autoscript-panel &>/dev/null
-    echo -e "\n${C_GREEN}✅ Panel credentials & secret path updated!${C_RESET}"
+    sleep 1
+    echo -e "\n${C_GREEN}✅ Panel credentials & port updated!${C_RESET}"
     echo -e "  ${C_CYAN}👤 Username:${C_RESET}    ${C_YELLOW}$new_user${C_RESET}"
     echo -e "  ${C_CYAN}🔑 Password:${C_RESET}    ${C_YELLOW}$new_pass${C_RESET}"
+    echo -e "  ${C_CYAN}🔌 Port:${C_RESET}        ${C_YELLOW}$new_port${C_RESET}"
     echo -e "  ${C_CYAN}🔐 Secret Path:${C_RESET}  ${C_YELLOW}/$new_secret${C_RESET}"
+    if systemctl is-active --quiet kabuti-autoscript-panel; then
+        echo -e "  ${C_CYAN}📡 Status:${C_RESET}      ${C_GREEN}🟢 Running${C_RESET}"
+    else
+        echo -e "  ${C_RED}❌ Panel failed to restart — check journalctl -u kabuti-autoscript-panel.${C_RESET}"
+    fi
 }
 
 generate_panel_api_key_cli() {
@@ -4627,16 +4690,9 @@ generate_panel_api_key_cli() {
     raw_key=$(python3 -c 'import secrets; print("kbt_" + secrets.token_hex(24))')
     key_hash=$(python3 -c 'import hashlib,secrets,sys; p=sys.argv[1]; s=secrets.token_hex(16); print(f"scrypt${s}${hashlib.scrypt(p.encode(), salt=s.encode(), n=16384, r=8, p=1).hex()}")' "$raw_key")
     source "$PANEL_CONF"
-    cat > "$PANEL_CONF" <<-PEOF
-PANEL_USER="${PANEL_USER:-}"
-PANEL_PASS_HASH='${PANEL_PASS_HASH:-}'
-PANEL_API_KEY_HASH='$key_hash'
-PANEL_BIND="${PANEL_BIND:-0.0.0.0}"
-PANEL_SECRET="${PANEL_SECRET:-}"
-PANEL_NAME="${PANEL_NAME:-Kabuti Autoscript}"
-PANEL_LOGO="${PANEL_LOGO:-🛡️}"
-PEOF
-    chmod 600 "$PANEL_CONF"
+    local active_port
+    active_port=$(_get_panel_port)
+    _write_panel_conf "${PANEL_USER:-}" "${PANEL_PASS_HASH:-}" "$key_hash" "${PANEL_BIND:-0.0.0.0}" "$active_port" "${PANEL_SECRET:-}" "${PANEL_NAME:-Kabuti Autoscript}" "${PANEL_LOGO:-🛡️}"
     systemctl restart kabuti-autoscript-panel &>/dev/null || true
     GENERATED_API_KEY="$raw_key"
     echo -e "\n${C_GREEN}✅ REST API Key generated (stored securely as scrypt hash):${C_RESET}"
@@ -4654,18 +4710,11 @@ toggle_panel_bind_localhost() {
     if [[ "${PANEL_BIND:-0.0.0.0}" == "127.0.0.1" ]]; then
         new_bind="0.0.0.0"
     fi
-    cat > "$PANEL_CONF" <<-PEOF
-PANEL_USER="${PANEL_USER:-}"
-PANEL_PASS_HASH='${PANEL_PASS_HASH:-}'
-PANEL_API_KEY_HASH='${PANEL_API_KEY_HASH:-}'
-PANEL_BIND="$new_bind"
-PANEL_SECRET="${PANEL_SECRET:-}"
-PANEL_NAME="${PANEL_NAME:-Kabuti Autoscript}"
-PANEL_LOGO="${PANEL_LOGO:-🛡️}"
-PEOF
-    chmod 600 "$PANEL_CONF"
+    local active_port
+    active_port=$(_get_panel_port)
+    _write_panel_conf "${PANEL_USER:-}" "${PANEL_PASS_HASH:-}" "${PANEL_API_KEY_HASH:-}" "$new_bind" "$active_port" "${PANEL_SECRET:-}" "${PANEL_NAME:-Kabuti Autoscript}" "${PANEL_LOGO:-🛡️}"
     systemctl restart kabuti-autoscript-panel &>/dev/null || true
-    echo -e "\n${C_GREEN}✅ Panel bind updated to ${C_YELLOW}${new_bind}:${PANEL_PORT}${C_RESET}"
+    echo -e "\n${C_GREEN}✅ Panel bind updated to ${C_YELLOW}${new_bind}:${active_port}${C_RESET}"
     if [[ "$new_bind" == "127.0.0.1" ]]; then
         echo -e "${C_DIM}Safe for Caddy / Nginx reverse proxy mode (not exposed publicly).${C_RESET}"
     fi
@@ -4689,7 +4738,7 @@ web_panel_menu() {
         printf "  ${C_GREEN}[ 1]${C_RESET} %-35s\n" "🚀 Install Web Panel"
         printf "  ${C_GREEN}[ 2]${C_RESET} %-35s\n" "🗑️  Uninstall Web Panel"
         printf "  ${C_GREEN}[ 3]${C_RESET} %-35s\n" "🔑 Show Panel Credentials"
-        printf "  ${C_GREEN}[ 4]${C_RESET} %-35s\n" "🔄 Change Panel Credentials"
+        printf "  ${C_GREEN}[ 4]${C_RESET} %-35s\n" "🔄 Change Credentials / Port"
         printf "  ${C_GREEN}[ 5]${C_RESET} %-35s\n" "🔃 Restart Panel Service"
         printf "  ${C_GREEN}[ 6]${C_RESET} %-35s\n" "🔐 Generate / Rotate REST API Key"
         printf "  ${C_GREEN}[ 7]${C_RESET} %-35s\n" "🛡️  Toggle Localhost Bind (127.0.0.1)"
@@ -5595,12 +5644,13 @@ system_health_diagnostics() {
         echo -e "   deSEC Domain:      ${C_YELLOW}${DESEC_DOMAIN} (token NOT set)${C_RESET}"
     fi
     if systemctl is-active --quiet kabuti-autoscript-panel 2>/dev/null; then
-        local hp
-        hp=$(curl -fsS --max-time 2 "http://127.0.0.1:${PANEL_PORT}/api/health" 2>/dev/null || true)
+        local hp active_pp
+        active_pp=$(_get_panel_port)
+        hp=$(curl -fsS --max-time 2 "http://127.0.0.1:${active_pp}/api/health" 2>/dev/null || true)
         if [[ -n "$hp" ]]; then
             echo -e "   Panel Health API:  ${C_GREEN}${hp}${C_RESET}"
         else
-            echo -e "   Panel Health API:  ${C_YELLOW}No response on 127.0.0.1:${PANEL_PORT}${C_RESET}"
+            echo -e "   Panel Health API:  ${C_YELLOW}No response on 127.0.0.1:${active_pp}${C_RESET}"
         fi
     fi
 
@@ -5722,7 +5772,8 @@ reverse_proxy_integration_menu() {
     if [[ -n "$rp_v2_path" ]]; then
         read -r -p "👉 3X-UI/V2Ray local backend port [10000]: " rp_v2_port; rp_v2_port="${rp_v2_port:-10000}"
     fi
-    local rp_secret="panel_secret"
+    local rp_secret="panel_secret" rp_panel_port
+    rp_panel_port=$(_get_panel_port)
     if [ -f "$PANEL_CONF" ]; then
         source "$PANEL_CONF"
         [[ -n "${PANEL_SECRET:-}" ]] && rp_secret="$PANEL_SECRET"
@@ -5745,7 +5796,7 @@ EOF
     fi
     cat <<EOF
     handle /${rp_secret}* {
-        reverse_proxy 127.0.0.1:${PANEL_PORT}
+        reverse_proxy 127.0.0.1:${rp_panel_port}
     }
 }
 EOF
@@ -5779,7 +5830,7 @@ EOF
     fi
     cat <<EOF
 location /${rp_secret} {
-    proxy_pass http://127.0.0.1:${PANEL_PORT};
+    proxy_pass http://127.0.0.1:${rp_panel_port};
     proxy_set_header Host \$host;
     proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto \$scheme;
@@ -6064,12 +6115,14 @@ telegram_bot_menu() {
                     press_enter; continue
                 fi
                 chmod +x "$BOT_SCRIPT"
+                local bot_panel_port
+                bot_panel_port=$(_get_panel_port)
                 GENERATED_API_KEY=""
                 generate_panel_api_key_cli
                 cat > "$BOT_CONF" <<EOF
 BOT_TOKEN="$bot_tok"
 ADMIN_IDS="$bot_admins"
-PANEL_URL="http://127.0.0.1:${PANEL_PORT}"
+PANEL_URL="http://127.0.0.1:${bot_panel_port}"
 PANEL_API_KEY="$GENERATED_API_KEY"
 ALERT_INTERVAL_SEC="300"
 DISK_ALERT_PCT="85"

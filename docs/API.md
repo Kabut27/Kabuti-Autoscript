@@ -1,4 +1,4 @@
-# Kabuti Autoscript REST API (v1.1.0)
+# Kabuti Autoscript REST API (v1.2.0)
 
 Base URL: `http://<server-ip>:44380` (or `https://your-domain` behind Caddy/Nginx).
 

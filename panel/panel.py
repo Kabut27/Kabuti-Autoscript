@@ -20,7 +20,7 @@ from urllib.parse import urlparse, parse_qs
 from datetime import datetime, timedelta
 
 # --- CONSTANTS ---
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 STARTED_AT = time.time()
 DB_FILE = "/etc/kabuti-autoscript/users.db"
 RESELLERS_DB = "/etc/kabuti-autoscript/resellers.db"
@@ -431,6 +431,7 @@ def get_panel_creds():
         "PANEL_PASS_HASH": "",
         "PANEL_API_KEY_HASH": "",
         "PANEL_BIND": "0.0.0.0",
+        "PANEL_PORT": "44380",
         "PANEL_SECRET": "",
         "PANEL_NAME": "Kabuti Autoscript",
         "PANEL_LOGO": "🛡️",
@@ -1153,11 +1154,26 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 pass
 
         # Admin sees everything
+        proxy_info = get_proxy_health()
+        domain = ""
+        for cfg_path, key_name in (("/etc/kabuti-autoscript/edge_cert.conf", "EDGE_DOMAIN="), ("/etc/kabuti-autoscript/dns_info.conf", "FULL_DOMAIN=")):
+            if os.path.exists(cfg_path):
+                try:
+                    with open(cfg_path, "r") as f:
+                        for line in f:
+                            if line.strip().startswith(key_name):
+                                val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                                if val and not domain:
+                                    domain = val
+                except Exception:
+                    pass
         online_sessions = get_online_sessions()
         procs = self.get_protocols_status()
         self.send_json(200, {
             "version": APP_VERSION,
             "server_ip": ip,
+            "domain": domain,
+            "proxy_ports": proxy_info.get("ports", []),
             "os_name": os_name,
             "uptime": uptime_str,
             "ram_percent": ram_percent,
@@ -1507,6 +1523,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     else:
                         f.write(line)
                         
+            log_audit(session.get("username", ""), "user_edit", target=username, detail=",".join(sorted(body.keys())), ip=self._client_ip())
             self.send_json(200, u)
 
     def handle_delete_user(self, username, session):
@@ -1713,6 +1730,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             "panel_name": creds.get("PANEL_NAME", "Kabuti Autoscript"),
             "panel_logo": creds.get("PANEL_LOGO", "🛡️"),
             "panel_bind": creds.get("PANEL_BIND", "0.0.0.0"),
+            "panel_port": int(os.environ.get("PANEL_PORT") or creds.get("PANEL_PORT", "44380") or 44380),
             "has_api_key": bool(creds.get("PANEL_API_KEY_HASH", "")),
             "has_custom_logo": os.path.exists("/etc/kabuti-autoscript/panel/logo.png") and creds.get("PANEL_LOGO") == "custom"
         })
@@ -1916,9 +1934,11 @@ def main():
     os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
     creds = get_panel_creds()
     bind_host = BIND_HOST or creds.get("PANEL_BIND", "0.0.0.0") or "0.0.0.0"
-    server_address = (bind_host, PORT)
+    port_raw = os.environ.get("PANEL_PORT") or creds.get("PANEL_PORT", "44380") or "44380"
+    port = int(port_raw) if str(port_raw).isdigit() else PORT
+    server_address = (bind_host, port)
     httpd = ThreadingHTTPServer(server_address, PanelAPIHandler)
-    print(f"Starting Kabuti Autoscript Panel v{APP_VERSION} on {bind_host}:{PORT}...", flush=True)
+    print(f"Starting Kabuti Autoscript Panel v{APP_VERSION} on {bind_host}:{port}...", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
