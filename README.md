@@ -34,6 +34,16 @@ curl -L -o install.sh "https://raw.githubusercontent.com/Kabut27/Kabuti-Autoscri
 
 *(Once installed, simply type `menu` in your terminal to launch the interface!)*
 
+### Easy Uninstall (Script, Services & Optional Packages)
+From the menu, choose **`[99] Uninstall Kabuti`** (Quick, Full with packages/users, or Backup + Uninstall), or run:
+```bash
+sudo menu --uninstall
+```
+Standalone uninstall (even if `menu` was removed):
+```bash
+curl -fsSL -o uninstall.sh "https://raw.githubusercontent.com/Kabut27/Kabuti-Autoscript/main/uninstall.sh" && sudo bash uninstall.sh && rm -f uninstall.sh
+```
+
 ---
 
 ## 🌟 Elite Features

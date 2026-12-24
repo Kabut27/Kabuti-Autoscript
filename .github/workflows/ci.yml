@@ -15,6 +15,7 @@ jobs:
       - name: Bash syntax check
         run: |
           bash -n install.sh
+          bash -n uninstall.sh
           bash -n menu.sh
           ./menu.sh --version
           ./menu.sh --help
@@ -22,7 +23,7 @@ jobs:
       - name: ShellCheck (errors)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
-          shellcheck -S error install.sh menu.sh
+          shellcheck -S error install.sh uninstall.sh menu.sh
 
       - name: Python syntax check and bot tests
         run: |

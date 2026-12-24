@@ -8,7 +8,7 @@ case "${1:-}" in
         exit 0
         ;;
     --help|-h)
-        echo "Usage: menu [--install-setup | --version | --help]"
+        echo "Usage: menu [--install-setup | --uninstall | --version | --help]"
         exit 0
         ;;
 esac
@@ -4239,16 +4239,79 @@ refresh_banner_cache() {
     BANNER_CACHE_TS=$now
 }
 
+_ui_top() {
+    printf "${C_DIM}╭────────────────────────────────────────────────────────╮${C_RESET}\n"
+}
+
+_ui_mid() {
+    printf "${C_DIM}├────────────────────────────────────────────────────────┤${C_RESET}\n"
+}
+
+_ui_bot() {
+    printf "${C_DIM}╰────────────────────────────────────────────────────────╯${C_RESET}\n"
+}
+
+_ui_section() {
+    local left_char="$1"
+    local title="$2"
+    local title_color="${3:-$C_CYAN}"
+    local right_char="┤"
+    [[ "$left_char" == "╭" ]] && right_char="╮"
+    local dash_count=$((53 - ${#title}))
+    (( dash_count < 0 )) && dash_count=0
+    local dashes=""
+    printf -v dashes '%*s' "$dash_count" ""
+    dashes=${dashes// /─}
+    printf "${C_DIM}%s─${C_RESET} ${C_BOLD}%b%s${C_RESET} ${C_DIM}%s%s${C_RESET}\n" "$left_char" "$title_color" "$title" "$dashes" "$right_char"
+}
+
+_ui_pair() {
+    local k1="$1" l1="$2" k2="$3" l2="$4"
+    local c1="${5:-$C_CHOICE}" c2="${6:-$C_CHOICE}"
+    printf "${C_DIM}│${C_RESET}  ${c1}[%2s]${C_RESET} %-21s  ${c2}[%2s]${C_RESET} %-21s${C_DIM}│${C_RESET}\n" "$k1" "${l1:0:21}" "$k2" "${l2:0:21}"
+}
+
+_ui_single() {
+    local k1="$1" l1="$2"
+    local c1="${3:-$C_CHOICE}"
+    printf "${C_DIM}│${C_RESET}  ${c1}[%2s]${C_RESET} %-49s${C_DIM}│${C_RESET}\n" "$k1" "${l1:0:49}"
+}
+
 show_banner() {
     refresh_banner_cache
     [[ -t 1 ]] && clear
+    local ver_tag="v${APP_VERSION}"
+    local title_txt="KABUTI AUTOSCRIPT"
+    local gap=$((52 - ${#title_txt} - ${#ver_tag}))
+    (( gap < 1 )) && gap=1
+    local spacer=""
+    printf -v spacer '%*s' "$gap" ""
+
+    local os_short="${BANNER_CACHE_OS_NAME}"
+    os_short="${os_short// (trixie)/}"
+    os_short="${os_short:0:20}"
+    local up_short="${BANNER_CACHE_UP_TIME}"
+    up_short="${up_short// minutes/m}"
+    up_short="${up_short// minute/m}"
+    up_short="${up_short// hours/h}"
+    up_short="${up_short// hour/h}"
+    up_short="${up_short// days/d}"
+    up_short="${up_short// day/d}"
+    up_short="${up_short// weeks/w}"
+    up_short="${up_short// week/w}"
+    up_short="${up_short:0:18}"
+    local mem_short="${BANNER_CACHE_RAM_USAGE}% used"
+    local users_short="${BANNER_CACHE_TOTAL_USERS} managed"
+    local live_short="${BANNER_CACHE_ONLINE_USERS} online"
+
     echo
-    echo -e "${C_TITLE}   Kabuti Autoscript ${C_RESET}${C_DIM}| v${APP_VERSION} Premium Edition${C_RESET}"
-    echo -e "${C_BLUE}   ─────────────────────────────────────────────────────────${C_RESET}"
-    printf "   ${C_GRAY}%-10s${C_RESET} %-20s ${C_GRAY}|${C_RESET} %s\n" "OS" "$BANNER_CACHE_OS_NAME" "Uptime: $BANNER_CACHE_UP_TIME"
-    printf "   ${C_GRAY}%-10s${C_RESET} %-20s ${C_GRAY}|${C_RESET} %s\n" "Memory" "${BANNER_CACHE_RAM_USAGE}% Used" "Online Sessions: ${C_WHITE}${BANNER_CACHE_ONLINE_USERS}${C_RESET}"
-    printf "   ${C_GRAY}%-10s${C_RESET} %-20s ${C_GRAY}|${C_RESET} %s\n" "Users" "${BANNER_CACHE_TOTAL_USERS} Managed Accounts" "Sys Load (1m): ${C_GREEN}${BANNER_CACHE_CPU_LOAD}${C_RESET}"
-    echo -e "${C_BLUE}   ─────────────────────────────────────────────────────────${C_RESET}"
+    _ui_top
+    printf "${C_DIM}│${C_RESET}  ${C_BOLD}${C_CYAN}%s${C_RESET}%s${C_GREEN}%s${C_RESET}  ${C_DIM}│${C_RESET}\n" "$title_txt" "$spacer" "$ver_tag"
+    _ui_mid
+    printf "${C_DIM}│${C_RESET}  ${C_GRAY}%-7s${C_RESET} %-20s  ${C_GRAY}%-5s${C_RESET} %-16s  ${C_DIM}│${C_RESET}\n" "OS" "$os_short" "Up" "${up_short:0:16}"
+    printf "${C_DIM}│${C_RESET}  ${C_GRAY}%-7s${C_RESET} %-20s  ${C_GRAY}%-5s${C_RESET} ${C_GREEN}%-16s${C_RESET}  ${C_DIM}│${C_RESET}\n" "Memory" "${mem_short:0:20}" "Load" "${BANNER_CACHE_CPU_LOAD:0:16}"
+    printf "${C_DIM}│${C_RESET}  ${C_GRAY}%-7s${C_RESET} %-20s  ${C_GRAY}%-5s${C_RESET} ${C_WHITE}%-16s${C_RESET}  ${C_DIM}│${C_RESET}\n" "Users" "${users_short:0:20}" "Live" "${live_short:0:16}"
+    _ui_bot
 }
 
 protocol_menu() {
@@ -4662,63 +4725,133 @@ web_panel_menu() {
     done
 }
 
+purge_optional_packages() {
+    echo -e "\n${C_BLUE}[*] Removing installed VPN & helper packages...${C_RESET}"
+    local pkgs=("haproxy" "nginx" "nginx-common" "fail2ban" "vnstat" "at" "jq" "certbot" "python3-certbot-nginx")
+    local installed_pkgs=()
+    local pkg
+    for pkg in "${pkgs[@]}"; do
+        if command -v dpkg &>/dev/null && dpkg -s "$pkg" &>/dev/null; then
+            installed_pkgs+=("$pkg")
+        elif command -v rpm &>/dev/null && rpm -q "$pkg" &>/dev/null; then
+            installed_pkgs+=("$pkg")
+        fi
+    done
+    if [[ ${#installed_pkgs[@]} -eq 0 ]]; then
+        echo -e "${C_DIM}No optional packages found to remove.${C_RESET}"
+        return 0
+    fi
+    echo -e "${C_YELLOW}Packages to purge:${C_RESET} ${installed_pkgs[*]}"
+    echo -e "${C_DIM}(Safe: openssh, python3, curl, wget, iptables, systemd are NEVER removed.)${C_RESET}"
+    read -r -p "Proceed purging these packages? (y/n): " pkg_ok
+    if [[ "$pkg_ok" != "y" && "$pkg_ok" != "Y" ]]; then
+        echo -e "${C_DIM}Skipped package purge.${C_RESET}"
+        return 0
+    fi
+    ff_pkg_purge "${installed_pkgs[@]}" >/dev/null 2>&1 || true
+    ff_pkg_autoremove >/dev/null 2>&1 || true
+    echo -e "${C_GREEN}Done purging packages.${C_RESET}"
+}
+
 uninstall_script() {
     clear; show_banner
-    echo -e "${C_RED}=====================================================${C_RESET}"
-    echo -e "${C_RED}       🔥 DANGER: UNINSTALL SCRIPT & ALL DATA 🔥      ${C_RESET}"
-    echo -e "${C_RED}=====================================================${C_RESET}"
-    echo -e "${C_YELLOW}This will PERMANENTLY remove this script and all its components, including:"
-    echo -e " - The main command ($(command -v menu))"
-    echo -e " - All configuration and user data ($DB_DIR)"
-    echo -e " - The active limiter service ($LIMITER_SERVICE)"
-    echo -e " - All installed services (badvpn, udp-custom, HAProxy Edge Stack, Nginx, DNSTT)"
-    echo -e "\n${C_RED}This action is irreversible.${C_RESET}"
-    echo ""
-    read -p "👉 Type 'yes' to confirm and proceed with uninstallation: " confirm
-    if [[ "$confirm" != "yes" ]]; then
-        echo -e "\n${C_GREEN}✅ Uninstallation cancelled.${C_RESET}"
-        return
-    fi
-    local -a removable_users=()
-    local remove_users_confirm
-    local remove_users_on_uninstall=false
-    mapfile -t removable_users < <(get_kabuti_autoscript_known_users)
-    if [[ ${#removable_users[@]} -gt 0 ]]; then
-        echo -e "\n${C_YELLOW}Kabuti Autoscript SSH users detected on this VPS:${C_RESET} ${removable_users[*]}"
-        read -p "👉 Do you also want to permanently delete these SSH users before uninstalling? (y/n): " remove_users_confirm
-        if [[ "$remove_users_confirm" == "y" || "$remove_users_confirm" == "Y" ]]; then
-            remove_users_on_uninstall=true
+    echo
+    _ui_section "╭" "UNINSTALL KABUTI AUTOSCRIPT" "$C_RED"
+    _ui_single "1" "Quick Uninstall (script & services only)" "$C_YELLOW"
+    _ui_single "2" "Full Clean Uninstall (script+users+packages)" "$C_RED"
+    _ui_single "3" "Backup Users & Quick Uninstall" "$C_GREEN"
+    _ui_single "0" "Cancel & Return" "$C_GRAY"
+    _ui_bot
+    echo
+    local umode
+    read -r -p "$(echo -e "${C_PROMPT}Select uninstall mode [0-3]: ${C_RESET}")" umode
+    case "$umode" in
+        1|2|3) ;;
+        *)
+            echo -e "\n${C_GREEN}Uninstall cancelled.${C_RESET}"
+            return
+            ;;
+    esac
+
+    if [[ "$umode" == "3" ]]; then
+        if [ -s "$DB_FILE" ]; then
+            local bkp="/root/kabuti-autoscript_users.tar.gz"
+            tar -czf "$bkp" -C "$(dirname "$DB_DIR")" "$(basename "$DB_DIR")" 2>/dev/null \
+                && echo -e "${C_GREEN}Backup saved to ${bkp}${C_RESET}" \
+                || echo -e "${C_YELLOW}Warning: backup failed; aborting uninstall.${C_RESET}"
         fi
     fi
-    export UNINSTALL_MODE="silent"
-    echo -e "\n${C_BLUE}--- 💥 Starting Uninstallation 💥 ---${C_RESET}"
-    
-    if [[ "$remove_users_on_uninstall" == "true" ]]; then
-        echo -e "\n${C_BLUE}🗑️ Removing Kabuti Autoscript SSH users before uninstall...${C_RESET}"
-        delete_kabuti_autoscript_user_accounts "${removable_users[@]}"
-    fi
-    
-    echo -e "\n${C_BLUE}🗑️ Removing active limiter service...${C_RESET}"
-    systemctl stop kabuti-autoscript-limiter &>/dev/null
-    systemctl disable kabuti-autoscript-limiter &>/dev/null
-    rm -f "$LIMITER_SERVICE"
-    rm -f "$LIMITER_SCRIPT"
-    
-    echo -e "\n${C_BLUE}🗑️ Removing bandwidth monitoring service...${C_RESET}"
-    systemctl stop kabuti-autoscript-bandwidth &>/dev/null
-    systemctl disable kabuti-autoscript-bandwidth &>/dev/null
-    rm -f "$BANDWIDTH_SERVICE"
-    rm -f "$BANDWIDTH_SCRIPT"
-    rm -rf "$LEGACY_BANDWIDTH_DIR"
-    rm -f "$TRIAL_CLEANUP_SCRIPT"
-    
-    echo -e "\n${C_BLUE}\ud83d\uddd1\ufe0f Removing SSH login banner...${C_RESET}"
-    rm -f "$LOGIN_INFO_SCRIPT"
-    rm -f "$SSHD_FF_CONFIG"
-    systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null
-    
-    chattr -i /etc/resolv.conf &>/dev/null
 
+    local confirm_msg="yes"
+    if [[ "$umode" == "2" ]]; then
+        echo -e "\n${C_RED}WARNING:${C_RESET} Full Uninstall removes script, services, configs, cron reboot,"
+        echo -e "torrent rules, backups, Kabuti SSH users, and optional packages."
+        read -r -p "Type 'YES' to confirm Full Uninstall: " confirm_msg
+        if [[ "$confirm_msg" != "YES" ]]; then
+            echo -e "\n${C_GREEN}Uninstall cancelled.${C_RESET}"
+            return
+        fi
+    else
+        read -r -p "Type 'yes' to confirm uninstall: " confirm_msg
+        if [[ "$confirm_msg" != "yes" ]]; then
+            echo -e "\n${C_GREEN}Uninstall cancelled.${C_RESET}"
+            return
+        fi
+    fi
+
+    local remove_users_on_uninstall=false
+    local purge_pkgs=false
+    local remove_xui=false
+    local restore_sshd=false
+    if [[ "$umode" == "2" ]]; then
+        remove_users_on_uninstall=true
+        purge_pkgs=true
+        if command -v x-ui &>/dev/null; then
+            read -r -p "Also uninstall 3X-UI / X-UI panel? (y/n) [n]: " xui_ans
+            [[ "$xui_ans" == "y" || "$xui_ans" == "Y" ]] && remove_xui=true
+        fi
+        local latest_ssh_bak
+        latest_ssh_bak=$(ls -1t /etc/ssh/sshd_config.backup.* 2>/dev/null | head -n 1 || true)
+        if [[ -n "$latest_ssh_bak" ]]; then
+            read -r -p "Restore original sshd_config from $(basename "$latest_ssh_bak")? (y/n) [n]: " ssh_ans
+            [[ "$ssh_ans" == "y" || "$ssh_ans" == "Y" ]] && restore_sshd=true
+        fi
+    else
+        local -a removable_users=()
+        mapfile -t removable_users < <(get_kabuti_autoscript_known_users)
+        if [[ ${#removable_users[@]} -gt 0 ]]; then
+            echo -e "\n${C_YELLOW}SSH users detected:${C_RESET} ${removable_users[*]}"
+            read -r -p "Also delete these SSH users? (y/n) [n]: " remove_users_confirm
+            [[ "$remove_users_confirm" == "y" || "$remove_users_confirm" == "Y" ]] && remove_users_on_uninstall=true
+        fi
+    fi
+
+    export UNINSTALL_MODE="silent"
+    echo -e "\n${C_BLUE}--- Starting Uninstall ---${C_RESET}"
+
+    if [[ "$remove_users_on_uninstall" == "true" ]]; then
+        local -a all_users=()
+        mapfile -t all_users < <(get_kabuti_autoscript_known_users)
+        if [[ ${#all_users[@]} -gt 0 ]]; then
+            echo -e "${C_BLUE}[*] Removing Kabuti SSH users...${C_RESET}"
+            delete_kabuti_autoscript_user_accounts "${all_users[@]}"
+        fi
+    fi
+
+    echo -e "${C_BLUE}[*] Stopping and removing services...${C_RESET}"
+    local svc
+    for svc in kabuti-autoscript-limiter kabuti-autoscript-bandwidth kabuti-autoscript-bot kabuti-autoscript-panel; do
+        systemctl stop "$svc" &>/dev/null || true
+        systemctl disable "$svc" &>/dev/null || true
+    done
+    rm -f "$LIMITER_SERVICE" "$LIMITER_SCRIPT" "$BANDWIDTH_SERVICE" "$BANDWIDTH_SCRIPT"
+    rm -rf "$LEGACY_BANDWIDTH_DIR"
+    rm -f "$TRIAL_CLEANUP_SCRIPT" "$LOGIN_INFO_SCRIPT" "$SSHD_FF_CONFIG"
+    rm -f "$BOT_SERVICE_FILE" "$BOT_SCRIPT" "$BOT_CONF"
+    rm -f "$FAIL2BAN_JAIL_FILE" "$SYSCTL_BBR_FILE" "$LIMITS_CONF_FILE"
+    rm -f "$SSH_BANNER_FILE"
+
+    chattr -i /etc/resolv.conf &>/dev/null || true
     purge_nginx "silent"
     uninstall_dnstt
     uninstall_badvpn
@@ -4727,26 +4860,45 @@ uninstall_script() {
     uninstall_kabuti_proxy
     uninstall_zivpn
     uninstall_web_panel
-    systemctl stop kabuti-autoscript-bot &>/dev/null || true
-    systemctl disable kabuti-autoscript-bot &>/dev/null || true
-    rm -f "$BOT_SERVICE_FILE" "$BOT_SCRIPT" "$BOT_CONF"
-    rm -f "$FAIL2BAN_JAIL_FILE" "$SYSCTL_BBR_FILE" "$LIMITS_CONF_FILE"
+    if [[ "$remove_xui" == "true" ]]; then
+        uninstall_xui_panel
+    fi
     delete_dns_record
-    
-    echo -e "\n${C_BLUE}🔄 Reloading systemd daemon...${C_RESET}"
+
+    echo -e "${C_BLUE}[*] Cleaning cron reboot, firewall rules & backups...${C_RESET}"
+    if command -v crontab &>/dev/null; then
+        (crontab -l 2>/dev/null | grep -v "systemctl reboot" | crontab -) 2>/dev/null || true
+    fi
+    _flush_torrent_rules 2>/dev/null || true
+    sysctl --system >/dev/null 2>&1 || true
+
+    if [[ "$restore_sshd" == "true" ]]; then
+        local latest_bak
+        latest_bak=$(ls -1t /etc/ssh/sshd_config.backup.* 2>/dev/null | head -n 1 || true)
+        if [[ -n "$latest_bak" ]]; then
+            cp -f "$latest_bak" /etc/ssh/sshd_config
+            chmod 600 /etc/ssh/sshd_config
+            echo -e "${C_GREEN}Restored /etc/ssh/sshd_config from $(basename "$latest_bak").${C_RESET}"
+        fi
+    fi
+    if sshd -t 2>/dev/null; then
+        systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
+    fi
+
+    if [[ "$purge_pkgs" == "true" ]]; then
+        purge_optional_packages
+        getent group "$FF_USERS_GROUP" >/dev/null 2>&1 && groupdel "$FF_USERS_GROUP" >/dev/null 2>&1 || true
+    fi
+
     systemctl daemon-reload
-    
-    echo -e "\n${C_BLUE}🗑️ Removing script and configuration files...${C_RESET}"
-    rm -rf "$BADVPN_BUILD_DIR"
-    rm -rf "$UDP_CUSTOM_DIR"
-    rm -rf "$DB_DIR"
-    rm -f "$(command -v menu)"
-    
-    echo -e "\n${C_GREEN}=============================================${C_RESET}"
-    echo -e "${C_GREEN}      Script has been successfully uninstalled.     ${C_RESET}"
-    echo -e "${C_GREEN}=============================================${C_RESET}"
-    echo -e "\nAll associated files and services have been removed."
-    echo "The 'menu' command will no longer work."
+    rm -rf "$BADVPN_BUILD_DIR" "$UDP_CUSTOM_DIR" "$DB_DIR"
+    local menu_path
+    menu_path=$(command -v menu 2>/dev/null || echo "/usr/local/bin/menu")
+    rm -f "$menu_path" "${menu_path}.bak" "${PANEL_SCRIPT}.bak" "${PANEL_HTML_FILE}.bak" "${BOT_SCRIPT}.bak"
+
+    echo -e "\n${C_GREEN}╭────────────────────────────────────────────────────────╮${C_RESET}"
+    echo -e "${C_GREEN}│  Kabuti Autoscript has been uninstalled cleanly.       │${C_RESET}"
+    echo -e "${C_GREEN}╰────────────────────────────────────────────────────────╯${C_RESET}"
     exit 0
 }
 
@@ -6007,36 +6159,29 @@ main_menu() {
     while true; do
         export UNINSTALL_MODE="interactive"
         show_banner
-        
         echo
-        echo -e "   ${C_TITLE}═══════════════════[ ${C_BOLD}👤 USER MANAGEMENT ${C_RESET}${C_TITLE}]═══════════════════${C_RESET}"
-        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "1" "✨ Create New User" "2" "🗑️  Delete User"
-        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "3" "🔄 Renew User Account" "4" "🔒 Lock User Account"
-        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "5" "🔓 Unlock User Account" "6" "✏️  Edit User Details"
-        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "7" "📋 List Managed Users" "8" "📱 Generate Client Config"
-        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "9" "⏱️  Create Trial Account" "10" "📊 View User Bandwidth"
-        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "11" "👥 Bulk Create Users"
-        
+        _ui_section "╭" "USERS" "$C_CYAN"
+        _ui_pair "1" "Create User" "2" "Delete User"
+        _ui_pair "3" "Renew User" "4" "Lock User"
+        _ui_pair "5" "Unlock User" "6" "Edit User"
+        _ui_pair "7" "List Users" "8" "Client Config"
+        _ui_pair "9" "Trial Account" "10" "User Bandwidth"
+        _ui_single "11" "Bulk Create"
+        _ui_section "├" "VPN & PROTOCOLS" "$C_CYAN"
+        _ui_pair "12" "Protocol Manager" "13" "Traffic Monitor"
+        _ui_pair "14" "Block Torrent" "23" "Live Sessions"
+        _ui_section "├" "SYSTEM & TOOLS" "$C_CYAN"
+        _ui_pair "15" "Free Domain (deSEC)" "16" "SSH Banner"
+        _ui_pair "17" "Auto-Reboot" "18" "Backup Data"
+        _ui_pair "19" "Restore Data" "20" "Cleanup Expired"
+        _ui_pair "21" "Web Control Panel" "22" "Health Check"
+        _ui_pair "24" "Fail2Ban Guard" "25" "TCP BBR Tuning"
+        _ui_pair "26" "Updater / Rollback" "27" "Telegram Bot"
+        _ui_section "├" "DANGER ZONE" "$C_RED"
+        _ui_pair "99" "Uninstall Kabuti" "0" "Exit" "$C_RED" "$C_YELLOW"
+        _ui_bot
         echo
-        echo -e "   ${C_TITLE}══════════════[ ${C_BOLD}🌐 VPN & PROTOCOLS ${C_RESET}${C_TITLE}]═══════════════${C_RESET}"
-        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "12" "🔌 Protocol Manager" "13" "📈 Traffic Monitor (Lite)"
-        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "14" "🚫 Block Torrent (Anti-P2P)"
-
-        echo
-        echo -e "   ${C_TITLE}══════════════[ ${C_BOLD}⚙️ SYSTEM SETTINGS ${C_RESET}${C_TITLE}]═══════════════${C_RESET}"
-        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "15" "🌐 Free Domain (deSEC)" "16" "🎨 SSH Banner Config"
-        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "17" "🔄 Auto-Reboot Task" "18" "💾 Backup User Data"
-        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "19" "📥 Restore User Data" "20" "🧹 Cleanup Expired Users"
-        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "21" "🌐 Web Control Panel" "22" "🩺 System Health Check"
-        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "23" "🟢 Live Sessions / Kick" "24" "🛑 Fail2Ban SSH Guard"
-        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "25" "🚀 TCP BBR Tuning" "26" "⬆️  Safe Updater / Rollback"
-        printf "     ${C_CHOICE}[%2s]${C_RESET} %-28s\n" "27" "🤖 Telegram Bot & Alerts"
-
-        echo
-        echo -e "   ${C_DANGER}═══════════════════[ ${C_BOLD}🔥 DANGER ZONE ${C_RESET}${C_DANGER}]═══════════════════${C_RESET}"
-        echo -e "     ${C_DANGER}[99]${C_RESET} Uninstall Script             ${C_WARN}[ 0]${C_RESET} Exit"
-        echo
-        if ! read -r -p "$(echo -e ${C_PROMPT}"👉 Select an option: "${C_RESET})" choice; then
+        if ! read -r -p "$(echo -e "  ${C_PROMPT}Select option ▸ ${C_RESET}")" choice; then
             echo
             exit 0
         fi
@@ -6080,6 +6225,11 @@ main_menu() {
 
 if [[ "${1:-}" == "--install-setup" ]]; then
     initial_setup
+    exit 0
+fi
+if [[ "${1:-}" == "--uninstall" ]]; then
+    require_interactive_terminal
+    uninstall_script
     exit 0
 fi
 
