@@ -18,8 +18,11 @@ X11DisplayOffset 10
 PrintMotd no
 PrintLastLog yes
 TCPKeepAlive yes
+UseDNS no
 ClientAliveInterval 60
 ClientAliveCountMax 3
+MaxStartups 1024:30:2048
+MaxSessions 1024
 AcceptEnv LANG LC_*
 Subsystem sftp internal-sftp
 UsePAM yes

@@ -417,7 +417,8 @@ func (s *server) handleConn(client net.Conn) {
 	if s.cfg.headerTimeout > 0 {
 		_ = client.SetWriteDeadline(time.Now().Add(s.cfg.headerTimeout))
 	}
-	if !s.cfg.simple101 && strings.EqualFold(headers["upgrade"], "websocket") {
+	isUpgrade := headers["upgrade"] != "" || strings.Contains(strings.ToLower(headers["connection"]), "upgrade")
+	if !s.cfg.simple101 && isUpgrade {
 		respHeaders := []string{
 			"Upgrade: websocket",
 			"Connection: Upgrade",

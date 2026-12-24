@@ -48,6 +48,7 @@ rm -f /usr/local/bin/kabuti-autoscript-limiter.sh \
       /usr/local/bin/menu \
       /usr/local/bin/menu.bak \
       /etc/ssh/sshd_config.d/kabuti-autoscript.conf \
+      /etc/ssh/sshd_config.d/90-kabuti-tuning.conf \
       /etc/fail2ban/jail.d/kabuti-autoscript.local \
       /etc/sysctl.d/99-kabuti-bbr.conf \
       /etc/security/limits.d/99-kabuti-autoscript.conf \

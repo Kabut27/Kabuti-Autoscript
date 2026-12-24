@@ -79,6 +79,7 @@ LEGACY_BANDWIDTH_DIR="/usr/local/bin/kabuti-autoscript-bandwidth"
 TRIAL_CLEANUP_SCRIPT="/usr/local/bin/kabuti-autoscript-trial-cleanup.sh"
 LOGIN_INFO_SCRIPT="/usr/local/bin/kabuti-autoscript-login-info.sh"
 SSHD_FF_CONFIG="/etc/ssh/sshd_config.d/kabuti-autoscript.conf"
+SSHD_TUNING_CONFIG="/etc/ssh/sshd_config.d/90-kabuti-tuning.conf"
 
 # --- Web Panel Variables ---
 PANEL_SCRIPT="/usr/local/bin/kabuti-autoscript-panel.py"
@@ -1223,10 +1224,31 @@ EOF
     fi
 }
 
+ensure_sshd_high_concurrency_tuning() {
+    local marker="# Kabuti Autoscript SSH High-Concurrency Tuning v1"
+    if [[ -f "$SSHD_TUNING_CONFIG" ]] && grep -Fqx "$marker" "$SSHD_TUNING_CONFIG" 2>/dev/null; then
+        return 0
+    fi
+    mkdir -p /etc/ssh/sshd_config.d 2>/dev/null || return 0
+    cat > "$SSHD_TUNING_CONFIG" <<EOF
+$marker
+UseDNS no
+MaxStartups 1024:30:2048
+MaxSessions 1024
+EOF
+    chmod 644 "$SSHD_TUNING_CONFIG" 2>/dev/null || true
+    if command -v sshd &>/dev/null && ! sshd -t 2>/dev/null; then
+        rm -f "$SSHD_TUNING_CONFIG" 2>/dev/null || true
+        return 0
+    fi
+    systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
+}
+
 sync_runtime_components_if_needed() {
     local limiter_marker="# Kabuti Autoscript limiter version 2026-12-24.3"
     cleanup_legacy_bandwidth_runtime
     setup_trial_cleanup_script >/dev/null 2>&1
+    ensure_sshd_high_concurrency_tuning >/dev/null 2>&1
     if [[ ! -f "$LIMITER_SCRIPT" ]] || ! grep -Fqx "$limiter_marker" "$LIMITER_SCRIPT" 2>/dev/null; then
         setup_limiter_service >/dev/null 2>&1
     fi
@@ -5129,7 +5151,7 @@ uninstall_script() {
     done
     rm -f "$LIMITER_SERVICE" "$LIMITER_SCRIPT" "$BANDWIDTH_SERVICE" "$BANDWIDTH_SCRIPT"
     rm -rf "$LEGACY_BANDWIDTH_DIR"
-    rm -f "$TRIAL_CLEANUP_SCRIPT" "$LOGIN_INFO_SCRIPT" "$SSHD_FF_CONFIG"
+    rm -f "$TRIAL_CLEANUP_SCRIPT" "$LOGIN_INFO_SCRIPT" "$SSHD_FF_CONFIG" "$SSHD_TUNING_CONFIG"
     rm -f "$BOT_SERVICE_FILE" "$BOT_SCRIPT" "$BOT_CONF"
     rm -f "$FAIL2BAN_JAIL_FILE" "$SYSCTL_BBR_FILE" "$LIMITS_CONF_FILE"
     rm -f "$SSH_BANNER_FILE"
@@ -6179,6 +6201,9 @@ fail2ban_menu() {
                 ff_pkg_install fail2ban || { echo -e "${C_RED}❌ Failed to install fail2ban.${C_RESET}"; press_enter; continue; }
                 mkdir -p /etc/fail2ban/jail.d
                 cat > "$FAIL2BAN_JAIL_FILE" <<EOF
+[DEFAULT]
+ignoreip = 127.0.0.1/8 ::1
+
 [sshd]
 enabled = true
 maxretry = 5
