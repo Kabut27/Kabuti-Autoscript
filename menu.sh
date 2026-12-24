@@ -99,6 +99,8 @@ FAIL2BAN_JAIL_FILE="/etc/fail2ban/jail.d/kabuti-autoscript.local"
 SYSCTL_BBR_FILE="/etc/sysctl.d/99-kabuti-bbr.conf"
 LIMITS_CONF_FILE="/etc/security/limits.d/99-kabuti-autoscript.conf"
 NODES_JSON_FILE="$DB_DIR/nodes.json"
+SYNC_STATE_FILE="$DB_DIR/sync_state.json"
+SYNC_EVENTS_LOG="$DB_DIR/sync_events.log"
 STRIKES_CONF_FILE="$DB_DIR/strikes.conf"
 STRIKE_EVENTS_LOG="$DB_DIR/strike_events.log"
 
@@ -434,6 +436,14 @@ _is_valid_password() {
     [[ -n "$pw" && ${#pw} -le 128 && "$pw" != *:* && "$pw" != *$'\n'* && "$pw" != *$'\r'* ]]
 }
 
+_record_sync_event() {
+    local ev_action="$1" ev_user="$2"
+    [[ -n "$ev_action" && -n "$ev_user" ]] || return 0
+    mkdir -p "$DB_DIR" 2>/dev/null || true
+    printf "%s\t%s\t%s\n" "$ev_action" "$ev_user" "$(date +%s)" >> "$SYNC_EVENTS_LOG" 2>/dev/null || true
+    chmod 600 "$SYNC_EVENTS_LOG" 2>/dev/null || true
+}
+
 _update_db_user_line() {
     local target_u="$1" new_p="$2" new_e="$3" new_l="$4" new_bw="$5" new_dbw="$6"
     [[ -f "$DB_FILE" ]] || return 1
@@ -455,6 +465,7 @@ _update_db_user_line() {
     ' "$DB_FILE" > "$db_tmp" && mv "$db_tmp" "$DB_FILE"
     chmod 600 "$DB_FILE" 2>/dev/null || true
     rm -f "$db_tmp" 2>/dev/null
+    _record_sync_event "upsert" "$target_u"
 }
 
 is_kabuti_autoscript_orphan_user() {
@@ -539,6 +550,7 @@ delete_kabuti_autoscript_user_accounts() {
         rm -f "$BANDWIDTH_DIR/${username}.usage" \
               "$BANDWIDTH_DIR/${username}.daily_usage" \
               "$BANDWIDTH_DIR/${username}.bw_locked" \
+              "$BANDWIDTH_DIR/${username}.admin_locked" \
               "$BANDWIDTH_DIR/${username}.conn_locked" \
               "$BANDWIDTH_DIR/${username}.daily_locked" \
               "$BANDWIDTH_DIR/${username}.strikes" \
@@ -547,6 +559,7 @@ delete_kabuti_autoscript_user_accounts() {
               "$BANDWIDTH_DIR/pidtrack/${username}__"*.last \
               "/etc/kabuti-autoscript/banners/${username}.txt" 2>/dev/null
         rm -rf "$BANDWIDTH_DIR/pidtrack/${username}" 2>/dev/null
+        _record_sync_event "delete" "$username"
     done
 
     if [[ -f "$DB_FILE" ]]; then
@@ -742,7 +755,7 @@ setup_limiter_service() {
     # Combined limiter + bandwidth monitoring
     cat > "$LIMITER_SCRIPT" << 'EOF'
 #!/bin/bash
-# Kabuti Autoscript limiter version 2026-12-24.2
+# Kabuti Autoscript limiter version 2026-12-24.3
 DB_FILE="/etc/kabuti-autoscript/users.db"
 BW_DIR="/etc/kabuti-autoscript/bandwidth"
 PID_DIR="$BW_DIR/pidtrack"
@@ -803,7 +816,7 @@ while true; do
             [[ -f "$locked_file" ]] || continue
             locked_user=$(basename "$locked_file" .daily_locked)
             rm -f "$locked_file"
-            if [[ ! -f "$BW_DIR/${locked_user}.bw_locked" && ! -f "$BW_DIR/${locked_user}.strike_banned" && ! -f "$BW_DIR/${locked_user}.strike_until" && ! -f "$BW_DIR/${locked_user}.conn_locked" ]]; then
+            if [[ ! -f "$BW_DIR/${locked_user}.admin_locked" && ! -f "$BW_DIR/${locked_user}.bw_locked" && ! -f "$BW_DIR/${locked_user}.strike_banned" && ! -f "$BW_DIR/${locked_user}.strike_until" && ! -f "$BW_DIR/${locked_user}.conn_locked" ]]; then
                 usermod -U "$locked_user" &>/dev/null
             fi
         done
@@ -820,7 +833,7 @@ while true; do
         if (( now_ts - lock_ts >= CONN_LOCK_DURATION )); then
             conn_locked_user=$(basename "$conn_lock_file" .conn_locked)
             rm -f "$conn_lock_file"
-            if [[ ! -f "$BW_DIR/${conn_locked_user}.bw_locked" && ! -f "$BW_DIR/${conn_locked_user}.daily_locked" && ! -f "$BW_DIR/${conn_locked_user}.strike_banned" && ! -f "$BW_DIR/${conn_locked_user}.strike_until" ]]; then
+            if [[ ! -f "$BW_DIR/${conn_locked_user}.admin_locked" && ! -f "$BW_DIR/${conn_locked_user}.bw_locked" && ! -f "$BW_DIR/${conn_locked_user}.daily_locked" && ! -f "$BW_DIR/${conn_locked_user}.strike_banned" && ! -f "$BW_DIR/${conn_locked_user}.strike_until" ]]; then
                 usermod -U "$conn_locked_user" &>/dev/null
             fi
         fi
@@ -918,7 +931,7 @@ while true; do
 
         # Auto-unlock expired temporary strike locks (never overrides permanent bans/BW locks)
         strike_until_file="$BW_DIR/${user}.strike_until"
-        if [[ -f "$strike_until_file" && ! -f "$BW_DIR/${user}.strike_banned" && ! -f "$BW_DIR/${user}.bw_locked" && ! -f "$BW_DIR/${user}.conn_locked" && ! -f "$BW_DIR/${user}.daily_locked" ]]; then
+        if [[ -f "$strike_until_file" && ! -f "$BW_DIR/${user}.admin_locked" && ! -f "$BW_DIR/${user}.strike_banned" && ! -f "$BW_DIR/${user}.bw_locked" && ! -f "$BW_DIR/${user}.conn_locked" && ! -f "$BW_DIR/${user}.daily_locked" ]]; then
             read -r s_until < "$strike_until_file"
             if [[ "$s_until" =~ ^[0-9]+$ ]] && (( current_ts >= s_until )); then
                 rm -f "$strike_until_file"
@@ -1211,7 +1224,7 @@ EOF
 }
 
 sync_runtime_components_if_needed() {
-    local limiter_marker="# Kabuti Autoscript limiter version 2026-12-24.2"
+    local limiter_marker="# Kabuti Autoscript limiter version 2026-12-24.3"
     cleanup_legacy_bandwidth_runtime
     setup_trial_cleanup_script >/dev/null 2>&1
     if [[ ! -f "$LIMITER_SCRIPT" ]] || ! grep -Fqx "$limiter_marker" "$LIMITER_SCRIPT" 2>/dev/null; then
@@ -1293,6 +1306,7 @@ fi
 rm -f "$BW_DIR/${username}.usage" \
       "$BW_DIR/${username}.daily_usage" \
       "$BW_DIR/${username}.bw_locked" \
+      "$BW_DIR/${username}.admin_locked" \
       "$BW_DIR/${username}.conn_locked" \
       "$BW_DIR/${username}.daily_locked" \
       "$BW_DIR/${username}.strikes" \
@@ -1301,6 +1315,7 @@ rm -f "$BW_DIR/${username}.usage" \
       "$BW_DIR/pidtrack/${username}__"*.last \
       "/etc/kabuti-autoscript/banners/${username}.txt" 2>/dev/null
 rm -rf "$BW_DIR/pidtrack/${username}" 2>/dev/null
+printf "delete\t%s\t%s\n" "$username" "$(date +%s)" >> /etc/kabuti-autoscript/sync_events.log 2>/dev/null || true
 TREOF
     chmod +x "$TRIAL_CLEANUP_SCRIPT"
 }
@@ -1819,6 +1834,7 @@ create_user() {
     usermod -aG "$FF_USERS_GROUP" "$username" 2>/dev/null
     echo "$username:$password" | chpasswd; chage -E "$expire_date" "$username"
     echo "$username:$password:$expire_date:$limit:$bandwidth_gb:$daily_bandwidth_gb:cli:admin" >> "$DB_FILE"
+    _record_sync_event "upsert" "$username"
     
     local bw_display="Unlimited"
     if [[ "$bandwidth_gb" != "0" ]]; then bw_display="${bandwidth_gb} GB"; fi
@@ -2008,6 +2024,8 @@ lock_user() {
         
         usermod -L "$u"
         if [ $? -eq 0 ]; then
+            touch "$BANDWIDTH_DIR/${u}.admin_locked" 2>/dev/null || true
+            _record_sync_event "upsert" "$u"
             killall -u "$u" -9 &>/dev/null
             echo -e " ✅ ${C_YELLOW}$u${C_RESET} locked and active sessions killed."
         else
@@ -2029,10 +2047,12 @@ unlock_user() {
         
         if usermod -U "$u"; then
             rm -f "$BANDWIDTH_DIR/${u}.bw_locked" \
+                  "$BANDWIDTH_DIR/${u}.admin_locked" \
                   "$BANDWIDTH_DIR/${u}.conn_locked" \
                   "$BANDWIDTH_DIR/${u}.daily_locked" \
                   "$BANDWIDTH_DIR/${u}.strike_until" \
                   "$BANDWIDTH_DIR/${u}.strike_banned" 2>/dev/null
+            _record_sync_event "upsert" "$u"
             echo -e " ✅ ${C_YELLOW}$u${C_RESET} unlocked."
         else
             echo -e " ❌ Failed to unlock ${C_YELLOW}$u${C_RESET}."
@@ -3742,6 +3762,7 @@ Type=simple
 ExecStart=$KABUTIPROXY_BINARY -p $ports
 Restart=always
 RestartSec=2s
+TimeoutStopSec=5s
 
 [Install]
 WantedBy=default.target
@@ -5276,6 +5297,7 @@ create_trial_account() {
     echo "$username:$password" | chpasswd
     chage -E "$expire_date" "$username"
     echo "$username:$password:$expire_date:$limit:$bandwidth_gb:0:trial:admin" >> "$DB_FILE"
+    _record_sync_event "upsert" "$username"
     
     # Schedule auto-cleanup via 'at'
     echo "$TRIAL_CLEANUP_SCRIPT $username" | at now + ${duration_hours} hours 2>/dev/null
@@ -5421,6 +5443,7 @@ bulk_create_users() {
         echo "$username:$password" | chpasswd
         chage -E "$expire_date" "$username"
         echo "$username:$password:$expire_date:$limit:$bandwidth_gb:$daily_bandwidth_gb:bulk:admin" >> "$DB_FILE"
+        _record_sync_event "upsert" "$username"
         printf "  ${C_GREEN}%-20s${C_RESET} | ${C_YELLOW}%-15s${C_RESET} | ${C_CYAN}%-12s${C_RESET}\n" "$username" "$password" "$expire_date"
         created=$((created + 1))
     done
@@ -5958,6 +5981,7 @@ Type=simple
 ExecStart=$KABUTIPROXY_BINARY $extra_args -p $PORTS
 Restart=always
 RestartSec=2s
+TimeoutStopSec=5s
 LimitNOFILE=65535
 
 [Install]
@@ -6249,7 +6273,8 @@ safe_updater_menu() {
             local tmpd
             tmpd=$(mktemp -d)
             echo -e "${C_BLUE}📥 Downloading latest release into temp staging...${C_RESET}"
-            if ! curl -fsSL "$REPO_RAW_BASE/menu.sh" -o "$tmpd/menu.sh" \
+            if ! (curl -fsSL --connect-timeout 10 --max-time 45 "$REPO_RAW_BASE/menu.sh" -o "$tmpd/menu.sh" \
+                  || curl -4 -fsSL --connect-timeout 10 --max-time 45 "$REPO_RAW_BASE/menu.sh" -o "$tmpd/menu.sh") \
                || ! head -n 1 "$tmpd/menu.sh" | grep -q '^#!/bin/bash' \
                || ! bash -n "$tmpd/menu.sh"; then
                 echo -e "${C_RED}❌ Download or syntax validation failed. Existing install untouched.${C_RESET}"
@@ -6263,23 +6288,28 @@ safe_updater_menu() {
             "$menu_bin" --sync-runtime >/dev/null 2>&1 || true
 
             if [ -f "$PANEL_SCRIPT" ]; then
-                if curl -fsSL "$PANEL_REPO_BASE/panel.py" -o "$tmpd/panel.py" \
+                echo -e "${C_BLUE}🔄 Updating Web Panel...${C_RESET}"
+                if (curl -fsSL --connect-timeout 10 --max-time 45 "$PANEL_REPO_BASE/panel.py" -o "$tmpd/panel.py" \
+                    || curl -4 -fsSL --connect-timeout 10 --max-time 45 "$PANEL_REPO_BASE/panel.py" -o "$tmpd/panel.py") \
                    && python3 -m py_compile "$tmpd/panel.py" 2>/dev/null \
-                   && curl -fsSL "$PANEL_REPO_BASE/index.html" -o "$tmpd/index.html"; then
+                   && (curl -fsSL --connect-timeout 10 --max-time 45 "$PANEL_REPO_BASE/index.html" -o "$tmpd/index.html" \
+                       || curl -4 -fsSL --connect-timeout 10 --max-time 45 "$PANEL_REPO_BASE/index.html" -o "$tmpd/index.html"); then
                     cp -f "$PANEL_SCRIPT" "${PANEL_SCRIPT}.bak" 2>/dev/null || true
                     cp -f "$PANEL_HTML_FILE" "${PANEL_HTML_FILE}.bak" 2>/dev/null || true
                     install -m 0755 "$tmpd/panel.py" "$PANEL_SCRIPT"
                     install -m 0644 "$tmpd/index.html" "$PANEL_HTML_FILE"
-                    systemctl restart kabuti-autoscript-panel &>/dev/null || true
+                    systemctl restart kabuti-autoscript-panel --no-block &>/dev/null || true
                     echo -e "${C_GREEN}✅ Web Panel updated & restarted.${C_RESET}"
                 fi
             fi
             if [ -f "$BOT_SCRIPT" ]; then
-                if curl -fsSL "$BOT_REPO_BASE/kabuti_bot.py" -o "$tmpd/kabuti_bot.py" \
+                echo -e "${C_BLUE}🔄 Updating Telegram Bot...${C_RESET}"
+                if (curl -fsSL --connect-timeout 10 --max-time 45 "$BOT_REPO_BASE/kabuti_bot.py" -o "$tmpd/kabuti_bot.py" \
+                    || curl -4 -fsSL --connect-timeout 10 --max-time 45 "$BOT_REPO_BASE/kabuti_bot.py" -o "$tmpd/kabuti_bot.py") \
                    && python3 -m py_compile "$tmpd/kabuti_bot.py" 2>/dev/null; then
                     cp -f "$BOT_SCRIPT" "${BOT_SCRIPT}.bak" 2>/dev/null || true
                     install -m 0755 "$tmpd/kabuti_bot.py" "$BOT_SCRIPT"
-                    systemctl restart kabuti-autoscript-bot &>/dev/null || true
+                    systemctl restart kabuti-autoscript-bot --no-block &>/dev/null || true
                     echo -e "${C_GREEN}✅ Telegram Bot updated & restarted.${C_RESET}"
                 fi
             fi
@@ -6288,13 +6318,26 @@ safe_updater_menu() {
                 arch=$(uname -m)
                 [[ "$arch" == "x86_64" ]] && kp_bin="kabutiproxy-amd64"
                 [[ "$arch" == "aarch64" || "$arch" == "arm64" ]] && kp_bin="kabutiproxy-arm64"
-                if [ -n "$kp_bin" ] && curl -fsSL "$REPO_RAW_BASE/$kp_bin" -o "$tmpd/$kp_bin" \
-                   && [ -s "$tmpd/$kp_bin" ] \
-                   && [ "$(od -An -tx1 -N4 "$tmpd/$kp_bin" 2>/dev/null | tr -d ' \n')" = "7f454c46" ]; then
-                    cp -f "$KABUTIPROXY_BINARY" "${KABUTIPROXY_BINARY}.bak" 2>/dev/null || true
-                    install -m 0755 "$tmpd/$kp_bin" "$KABUTIPROXY_BINARY"
-                    systemctl restart kabutiproxy &>/dev/null || true
-                    echo -e "${C_GREEN}✅ Kabuti Proxy ($kp_bin) updated & restarted.${C_RESET}"
+                if [ -n "$kp_bin" ]; then
+                    echo -e "${C_BLUE}🔄 Checking Kabuti Proxy ($kp_bin)...${C_RESET}"
+                    if (curl -fsSL --connect-timeout 10 --max-time 60 "$REPO_RAW_BASE/$kp_bin" -o "$tmpd/$kp_bin" \
+                        || curl -4 -fsSL --connect-timeout 10 --max-time 60 "$REPO_RAW_BASE/$kp_bin" -o "$tmpd/$kp_bin") \
+                       && [ -s "$tmpd/$kp_bin" ] \
+                       && [ "$(od -An -tx1 -N4 "$tmpd/$kp_bin" 2>/dev/null | tr -d ' \n')" = "7f454c46" ]; then
+                        local old_sha new_sha
+                        old_sha=$(sha256sum "$KABUTIPROXY_BINARY" 2>/dev/null | awk '{print $1}')
+                        new_sha=$(sha256sum "$tmpd/$kp_bin" 2>/dev/null | awk '{print $1}')
+                        if [[ -n "$old_sha" && "$old_sha" == "$new_sha" ]]; then
+                            echo -e "${C_GREEN}✅ Kabuti Proxy ($kp_bin) already up to date (active sessions kept alive).${C_RESET}"
+                        else
+                            sed -i '/^RestartSec=/a TimeoutStopSec=5s' "$KABUTIPROXY_SERVICE_FILE" 2>/dev/null || true
+                            systemctl daemon-reload &>/dev/null || true
+                            cp -f "$KABUTIPROXY_BINARY" "${KABUTIPROXY_BINARY}.bak" 2>/dev/null || true
+                            install -m 0755 "$tmpd/$kp_bin" "$KABUTIPROXY_BINARY"
+                            systemctl restart kabutiproxy --no-block &>/dev/null || true
+                            echo -e "${C_GREEN}✅ Kabuti Proxy ($kp_bin) updated & restart queued.${C_RESET}"
+                        fi
+                    fi
                 fi
             fi
             rm -rf "$tmpd"
@@ -6511,8 +6554,15 @@ else:
         print(f"  [{n['id']}] {n['name']} ({n.get('country','')}) — {n['url']} [{st}] {extra}")
 PYEOF
         echo
+        local sync_enabled_disp="ON"
+        if [[ -f "$SYNC_STATE_FILE" ]] && grep -q '"sync_enabled"[[:space:]]*:[[:space:]]*false' "$SYNC_STATE_FILE" 2>/dev/null; then
+            sync_enabled_disp="OFF"
+        fi
+        echo -e "  Auto-Sync Shared Users: ${C_YELLOW}${sync_enabled_disp}${C_RESET}\n"
         printf "  ${C_GREEN}[ 1]${C_RESET} Add Remote Node\n"
         printf "  ${C_RED}[ 2]${C_RESET} Remove Remote Node\n"
+        printf "  ${C_CYAN}[ 3]${C_RESET} Sync All Nodes Users Now\n"
+        printf "  ${C_YELLOW}[ 4]${C_RESET} Toggle Auto-Sync Users (ON/OFF)\n"
         printf "  ${C_WARN}[ 0]${C_RESET} Return\n\n"
         read -r -p "Choice: " n_choice
         case "$n_choice" in
@@ -6558,6 +6608,46 @@ else:
     json.dump(new_nodes, open(path, "w"), indent=2)
     os.chmod(path, 0o600)
     print(f"Removed node [{target}]")
+PYEOF
+                press_enter
+                ;;
+            3)
+                if [ ! -f "$PANEL_SCRIPT" ]; then
+                    echo -e "${C_RED}❌ Install Web Panel first ([21]) to run Multi-Node Sync.${C_RESET}"
+                else
+                    echo -e "${C_BLUE}🔄 Running bidirectional user sync across all nodes...${C_RESET}"
+                    python3 - "$PANEL_SCRIPT" <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("kabuti_panel", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+res = mod.sync_all_nodes(force=True)
+print("  " + res.get("summary", "Done"))
+for nr in res.get("nodes", []):
+    st = "OK" if nr.get("ok") else ("ERR: " + str(nr.get("error", "")))
+    print(f"   - [{nr.get('id')}] {st} (created={nr.get('created',0)}, updated={nr.get('updated',0)}, deleted={nr.get('deleted',0)})")
+PYEOF
+                fi
+                press_enter
+                ;;
+            4)
+                python3 - "$SYNC_STATE_FILE" <<'PYEOF'
+import json, os, sys
+p = sys.argv[1]
+st = {}
+if os.path.exists(p):
+    try:
+        st = json.load(open(p))
+    except Exception:
+        st = {}
+cur = bool(st.get("sync_enabled", True))
+st["sync_enabled"] = not cur
+os.makedirs(os.path.dirname(p), exist_ok=True)
+tmp = p + ".tmp"
+json.dump(st, open(tmp, "w"), indent=2)
+os.replace(tmp, p)
+os.chmod(p, 0o600)
+print("Auto-Sync Users is now:", "ON" if st["sync_enabled"] else "OFF")
 PYEOF
                 press_enter
                 ;;

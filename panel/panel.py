@@ -14,10 +14,15 @@ import glob
 import re
 import csv
 import io
+from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from http import cookies
 from urllib.parse import urlparse, parse_qs, unquote
 from datetime import datetime, timedelta, timezone
+try:
+    import pwd as _pwd_mod
+except ImportError:
+    _pwd_mod = None
 
 # --- CONSTANTS ---
 APP_VERSION = "1.3.0"
@@ -30,6 +35,15 @@ PANEL_HTML = "/etc/kabuti-autoscript/panel/index.html"
 AUDIT_LOG = "/etc/kabuti-autoscript/audit.log"
 PROXY_CONF = "/etc/kabuti-autoscript/kabutiproxy_config.conf"
 NODES_FILE = "/etc/kabuti-autoscript/nodes.json"
+SYNC_STATE_FILE = "/etc/kabuti-autoscript/sync_state.json"
+SYNC_EVENTS_LOG = "/etc/kabuti-autoscript/sync_events.log"
+TOMBSTONE_TTL_SEC = 30 * 86400
+PROTECTED_SYSTEM_USERS = frozenset({
+    "root", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail", "news",
+    "uucp", "proxy", "www-data", "backup", "list", "irc", "gnats", "nobody",
+    "systemd-network", "systemd-resolve", "messagebus", "sshd", "ubuntu",
+    "debian", "centos", "rocky", "almalinux", "ec2-user", "admin", "fedora",
+})
 STRIKES_CONF = "/etc/kabuti-autoscript/strikes.conf"
 STRIKE_EVENTS_LOG = "/etc/kabuti-autoscript/strike_events.log"
 NODE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{2,24}$")
@@ -49,6 +63,8 @@ sessions_lock = threading.Lock()
 login_attempts = {}  # ip -> [timestamp, ...]
 login_lock = threading.Lock()
 audit_lock = threading.Lock()
+sync_state_lock = threading.RLock()
+sync_run_lock = threading.Lock()
 _ip_cache = {"ip": "", "ts": 0.0}
 
 def _chmod_private(path):
@@ -221,6 +237,9 @@ def _is_bw_locked(username):
         os.path.exists(os.path.join(BW_DIR, f"{username}.{ext}"))
         for ext in ("bw_locked", "conn_locked", "daily_locked")
     )
+
+def _is_admin_locked(username):
+    return os.path.exists(os.path.join(BW_DIR, f"{username}.admin_locked"))
 
 def _is_strike_locked(username):
     if os.path.exists(os.path.join(BW_DIR, f"{username}.strike_banned")):
@@ -693,6 +712,665 @@ def check_node_status(node):
         info.update({"online": False, "error": dash.get("error", f"HTTP {code}")})
     return info
 
+# --- MULTI-NODE USER SYNC ENGINE ---
+def _default_sync_state():
+    return {
+        "node_uuid": secrets.token_hex(16),
+        "sync_enabled": True,
+        "sync_interval_sec": 60,
+        "last_sync_ts": 0,
+        "last_sync_summary": "Not synced yet",
+        "user_updated_at": {},
+        "tombstones": {},
+    }
+
+def _sync_state_path():
+    if SYNC_STATE_FILE == "/etc/kabuti-autoscript/sync_state.json" and os.path.dirname(NODES_FILE) != "/etc/kabuti-autoscript":
+        return os.path.join(os.path.dirname(NODES_FILE), "sync_state.json")
+    return SYNC_STATE_FILE
+
+def _sync_events_path():
+    if SYNC_EVENTS_LOG == "/etc/kabuti-autoscript/sync_events.log" and os.path.dirname(NODES_FILE) != "/etc/kabuti-autoscript":
+        return os.path.join(os.path.dirname(NODES_FILE), "sync_events.log")
+    return SYNC_EVENTS_LOG
+
+def _load_sync_state_locked():
+    st = _default_sync_state()
+    spath = _sync_state_path()
+    need_save = not os.path.exists(spath)
+    if not need_save:
+        try:
+            with open(spath, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                st.update(loaded)
+        except Exception:
+            need_save = True
+    if not st.get("node_uuid"):
+        st["node_uuid"] = secrets.token_hex(16)
+        need_save = True
+    if not isinstance(st.get("user_updated_at"), dict):
+        st["user_updated_at"] = {}
+        need_save = True
+    if not isinstance(st.get("tombstones"), dict):
+        st["tombstones"] = {}
+        need_save = True
+    if _ingest_cli_sync_events_locked(st):
+        need_save = True
+    now = int(time.time())
+    stale_tombs = [u for u, ts in st["tombstones"].items() if now - int(ts or 0) > TOMBSTONE_TTL_SEC]
+    for u in stale_tombs:
+        del st["tombstones"][u]
+        need_save = True
+    if need_save:
+        _save_sync_state_locked(st)
+    return st
+
+def _save_sync_state_locked(st):
+    spath = _sync_state_path()
+    try:
+        os.makedirs(os.path.dirname(spath), exist_ok=True)
+        tmp = spath + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, indent=2)
+        os.replace(tmp, spath)
+        _chmod_private(spath)
+    except OSError:
+        pass
+
+def _ingest_cli_sync_events_locked(st):
+    epath = _sync_events_path()
+    if not os.path.exists(epath):
+        return False
+    changed = False
+    try:
+        with open(epath, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        if lines:
+            with open(epath, "w", encoding="utf-8") as f:
+                f.write("")
+            _chmod_private(epath)
+        for raw in lines:
+            parts = raw.strip().split("\t")
+            if len(parts) < 2:
+                continue
+            action, un = parts[0], parts[1].strip()
+            if not un or un in PROTECTED_SYSTEM_USERS:
+                continue
+            try:
+                ts = int(parts[2]) if len(parts) > 2 else int(time.time())
+            except ValueError:
+                ts = int(time.time())
+            if action == "upsert":
+                prev = int(st["user_updated_at"].get(un, 0))
+                st["user_updated_at"][un] = max(prev, ts)
+                if ts >= int(st["tombstones"].get(un, 0)):
+                    st["tombstones"].pop(un, None)
+                changed = True
+            elif action == "delete":
+                prev_t = int(st["tombstones"].get(un, 0))
+                st["tombstones"][un] = max(prev_t, ts)
+                st["user_updated_at"].pop(un, None)
+                changed = True
+    except Exception:
+        pass
+    return changed
+
+def record_user_sync_upsert(usernames, trigger=True):
+    if isinstance(usernames, str):
+        usernames = [usernames]
+    now = int(time.time())
+    with sync_state_lock:
+        st = _load_sync_state_locked()
+        for un in usernames:
+            if not un or un in PROTECTED_SYSTEM_USERS:
+                continue
+            st["user_updated_at"][un] = max(now, int(st["user_updated_at"].get(un, 0)) + 1)
+            st["tombstones"].pop(un, None)
+        _save_sync_state_locked(st)
+        enabled = bool(st.get("sync_enabled", True))
+    if trigger and enabled:
+        trigger_sync_async()
+
+def record_user_sync_delete(usernames, trigger=True):
+    if isinstance(usernames, str):
+        usernames = [usernames]
+    now = int(time.time())
+    with sync_state_lock:
+        st = _load_sync_state_locked()
+        for un in usernames:
+            if not un or un in PROTECTED_SYSTEM_USERS:
+                continue
+            prev_u = int(st["user_updated_at"].pop(un, 0))
+            prev_t = int(st["tombstones"].get(un, 0))
+            st["tombstones"][un] = max(now, prev_u + 1, prev_t + 1)
+        _save_sync_state_locked(st)
+        enabled = bool(st.get("sync_enabled", True))
+    if trigger and enabled:
+        trigger_sync_async()
+
+def get_sync_status():
+    with sync_state_lock:
+        st = _load_sync_state_locked()
+    nodes = [n for n in load_nodes() if n.get("enabled", True)]
+    return {
+        "sync_enabled": bool(st.get("sync_enabled", True)),
+        "sync_interval_sec": int(st.get("sync_interval_sec", 60) or 60),
+        "last_sync_ts": int(st.get("last_sync_ts", 0) or 0),
+        "last_sync_summary": st.get("last_sync_summary", "Not synced yet"),
+        "node_count": len(nodes),
+        "tombstone_count": len(st.get("tombstones", {})),
+    }
+
+def update_sync_config(sync_enabled=None, sync_interval_sec=None):
+    with sync_state_lock:
+        st = _load_sync_state_locked()
+        if sync_enabled is not None:
+            st["sync_enabled"] = bool(sync_enabled)
+        if sync_interval_sec is not None:
+            st["sync_interval_sec"] = max(15, min(3600, int(sync_interval_sec)))
+        _save_sync_state_locked(st)
+    return get_sync_status()
+
+def get_local_sync_snapshot():
+    with sync_state_lock:
+        st = _load_sync_state_locked()
+        users = read_db()
+        current_names = {u["username"] for u in users}
+        now = int(time.time())
+        db_mtime = int(os.path.getmtime(DB_FILE)) if os.path.exists(DB_FILE) else now
+        dirty = False
+
+        # Detect external removals of previously tracked users
+        for tracked_u in list(st["user_updated_at"].keys()):
+            if tracked_u not in current_names and tracked_u not in PROTECTED_SYSTEM_USERS:
+                prev_u = int(st["user_updated_at"].pop(tracked_u, 0))
+                st["tombstones"][tracked_u] = max(now, prev_u + 1, int(st["tombstones"].get(tracked_u, 0)))
+                dirty = True
+
+        snap_users = []
+        for u in users:
+            un = u["username"]
+            if un in PROTECTED_SYSTEM_USERS or not re.match(r"^[a-zA-Z0-9_]{3,32}$", un):
+                continue
+            if un not in st["user_updated_at"]:
+                tomb_ts = int(st["tombstones"].get(un, 0))
+                init_ts = max(db_mtime, tomb_ts + 1) if tomb_ts > 0 else db_mtime
+                st["user_updated_at"][un] = init_ts
+                st["tombstones"].pop(un, None)
+                dirty = True
+            snap_users.append({
+                "username": un,
+                "password": u["password"],
+                "expire_date": u["expire_date"],
+                "conn_limit": int(u.get("conn_limit", 1) or 1),
+                "bandwidth_gb": float(u.get("bandwidth_gb", 0.0) or 0.0),
+                "daily_bandwidth_gb": float(u.get("daily_bandwidth_gb", 0.0) or 0.0),
+                "account_type": u.get("account_type") or "web",
+                "owner": u.get("owner") or "admin",
+                "admin_locked": _is_admin_locked(un),
+                "updated_at": int(st["user_updated_at"][un]),
+            })
+        if dirty:
+            _save_sync_state_locked(st)
+        return {
+            "node_uuid": st["node_uuid"],
+            "server_ts": now,
+            "sync_enabled": bool(st.get("sync_enabled", True)),
+            "users": snap_users,
+            "tombstones": {k: int(v) for k, v in st["tombstones"].items()},
+        }
+
+def _is_safe_os_account_for_sync(username, existing_db_names):
+    if not username or username in PROTECTED_SYSTEM_USERS:
+        return False
+    if not re.match(r"^[a-zA-Z0-9_]{3,32}$", username):
+        return False
+    if username in existing_db_names:
+        return True
+    if _pwd_mod is not None:
+        try:
+            pw_ent = _pwd_mod.getpwnam(username)
+            shell = pw_ent.pw_shell or ""
+            if pw_ent.pw_uid < 1000:
+                return False
+            if not (shell.endswith("/nologin") or shell.endswith("/false")):
+                return False
+        except KeyError:
+            pass
+    return True
+
+def _user_sync_differs(a, b):
+    return (
+        a.get("password") != b.get("password")
+        or a.get("expire_date") != b.get("expire_date")
+        or int(a.get("conn_limit", 1)) != int(b.get("conn_limit", 1))
+        or round(float(a.get("bandwidth_gb", 0.0)), 3) != round(float(b.get("bandwidth_gb", 0.0)), 3)
+        or round(float(a.get("daily_bandwidth_gb", 0.0)), 3) != round(float(b.get("daily_bandwidth_gb", 0.0)), 3)
+        or (a.get("account_type") or "web") != (b.get("account_type") or "web")
+        or (a.get("owner") or "admin") != (b.get("owner") or "admin")
+        or bool(a.get("admin_locked", False)) != bool(b.get("admin_locked", False))
+    )
+
+def apply_sync_operations(upserts=None, deletes=None, tombstones=None):
+    upserts = upserts or []
+    deletes = deletes or []
+    tombstones = tombstones or {}
+    created_count = 0
+    updated_count = 0
+    deleted_count = 0
+
+    with db_lock:
+        current_users = read_db()
+        by_name = {u["username"]: u for u in current_users}
+        existing_names = set(by_name.keys())
+
+        # 1. Process deletions (only delete accounts currently managed in users.db)
+        deleted_set = set()
+        for raw_un in deletes:
+            un = str(raw_un or "").strip()
+            if not un or un in PROTECTED_SYSTEM_USERS or un not in existing_names:
+                continue
+            force_delete_system_user(un)
+            remove_user_artifacts(un)
+            deleted_set.add(un)
+            existing_names.discard(un)
+            by_name.pop(un, None)
+            deleted_count += 1
+
+        # 2. Process upserts (creates & updates)
+        upserted_timestamps = {}
+        today = datetime.now().date()
+        for item in upserts:
+            if not isinstance(item, dict):
+                continue
+            un = str(item.get("username", "")).strip()
+            if not _is_safe_os_account_for_sync(un, existing_names):
+                continue
+            try:
+                pwd_val = _validate_password(item.get("password", ""))
+                _, conn_val, bw_val, dbw_val, _ = _validate_limits(
+                    conn=item.get("conn_limit", 1),
+                    bw=item.get("bandwidth_gb", 0),
+                    dbw=item.get("daily_bandwidth_gb", 0),
+                )
+            except Exception:
+                continue
+            exp_val = str(item.get("expire_date", "Never") or "Never").strip()
+            if exp_val != "Never" and not re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", exp_val):
+                continue
+            acct_type = str(item.get("account_type", "web") or "web").replace(":", "")[:24]
+            owner_val = str(item.get("owner", "admin") or "admin").replace(":", "")[:32]
+            admin_locked = bool(item.get("admin_locked", False))
+            upd_ts = int(item.get("updated_at") or time.time())
+
+            new_rec = {
+                "username": un,
+                "password": pwd_val,
+                "expire_date": exp_val,
+                "conn_limit": conn_val,
+                "bandwidth_gb": bw_val,
+                "daily_bandwidth_gb": dbw_val,
+                "account_type": acct_type,
+                "owner": owner_val,
+            }
+
+            if un not in existing_names:
+                code_id, _, _ = run_cmd(["id", un], ignore_errors=True)
+                if code_id != 0:
+                    run_cmd(["useradd", "-m", "-s", "/usr/sbin/nologin", un])
+                run_cmd(["usermod", "-aG", FF_USERS_GROUP, un], ignore_errors=True)
+                run_cmd(["chpasswd"], input_data=f"{un}:{pwd_val}\n")
+                run_cmd(["chage", "-E", ("-1" if exp_val == "Never" else exp_val), un], ignore_errors=True)
+                os.makedirs(BW_DIR, exist_ok=True)
+                for fn in (f"{un}.usage", f"{un}.daily_usage"):
+                    fp = os.path.join(BW_DIR, fn)
+                    if not os.path.exists(fp):
+                        with open(fp, "w", encoding="utf-8") as f:
+                            f.write("0")
+                if admin_locked:
+                    with open(os.path.join(BW_DIR, f"{un}.admin_locked"), "w", encoding="utf-8") as f:
+                        f.write("1\n")
+                    run_cmd(["usermod", "-L", un], ignore_errors=True)
+                else:
+                    _safe_remove(os.path.join(BW_DIR, f"{un}.admin_locked"))
+                by_name[un] = new_rec
+                existing_names.add(un)
+                deleted_set.discard(un)
+                created_count += 1
+            else:
+                cur_rec = by_name[un]
+                cur_with_lock = dict(cur_rec, admin_locked=_is_admin_locked(un))
+                target_with_lock = dict(new_rec, admin_locked=admin_locked)
+                if _user_sync_differs(cur_with_lock, target_with_lock):
+                    if cur_rec.get("password") != pwd_val:
+                        run_cmd(["chpasswd"], input_data=f"{un}:{pwd_val}\n")
+                    if cur_rec.get("expire_date") != exp_val:
+                        run_cmd(["chage", "-E", ("-1" if exp_val == "Never" else exp_val), un], ignore_errors=True)
+                    os.makedirs(BW_DIR, exist_ok=True)
+                    if admin_locked:
+                        with open(os.path.join(BW_DIR, f"{un}.admin_locked"), "w", encoding="utf-8") as f:
+                            f.write("1\n")
+                        run_cmd(["usermod", "-L", un], ignore_errors=True)
+                        run_cmd(["killall", "-u", un, "-9"], ignore_errors=True)
+                    else:
+                        _safe_remove(os.path.join(BW_DIR, f"{un}.admin_locked"))
+                        is_exp = False
+                        if exp_val != "Never":
+                            try:
+                                is_exp = datetime.strptime(exp_val, "%Y-%m-%d").date() < today
+                            except ValueError:
+                                pass
+                        if not is_exp and not _is_bw_locked(un) and not _is_strike_locked(un):
+                            run_cmd(["usermod", "-U", un], ignore_errors=True)
+                    by_name[un] = new_rec
+                    updated_count += 1
+
+            upserted_timestamps[un] = upd_ts
+
+        if created_count > 0 or updated_count > 0 or deleted_count > 0:
+            existing_lines = []
+            if os.path.exists(DB_FILE):
+                with open(DB_FILE, "r", encoding="utf-8") as f:
+                    existing_lines = f.readlines()
+            written = set()
+            out_lines = []
+            for line in existing_lines:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    out_lines.append(line)
+                    continue
+                uname = s.split(":", 1)[0]
+                if uname in deleted_set:
+                    continue
+                if uname in by_name:
+                    out_lines.append(format_db_line(by_name[uname]))
+                    written.add(uname)
+                else:
+                    out_lines.append(line)
+            for uname, rec in by_name.items():
+                if uname not in written:
+                    out_lines.append(format_db_line(rec))
+            _write_db_lines_atomic(out_lines)
+
+    with sync_state_lock:
+        st = _load_sync_state_locked()
+        for un in deleted_set:
+            st["user_updated_at"].pop(un, None)
+        for un, ts_val in tombstones.items():
+            if un in PROTECTED_SYSTEM_USERS:
+                continue
+            ts_int = int(ts_val or 0)
+            if un not in upserted_timestamps and ts_int > int(st["user_updated_at"].get(un, 0)):
+                st["tombstones"][un] = max(ts_int, int(st["tombstones"].get(un, 0)))
+                st["user_updated_at"].pop(un, None)
+        for un, ts_val in upserted_timestamps.items():
+            st["user_updated_at"][un] = max(int(ts_val), int(st["user_updated_at"].get(un, 0)))
+            if int(ts_val) >= int(st["tombstones"].get(un, 0)):
+                st["tombstones"].pop(un, None)
+        _save_sync_state_locked(st)
+
+    if created_count > 0 or updated_count > 0 or deleted_count > 0:
+        refresh_ssh_banner_config()
+
+    return {
+        "success": True,
+        "created": created_count,
+        "updated": updated_count,
+        "deleted": deleted_count,
+    }
+
+def _fetch_remote_sync_snapshot(node, local_ts):
+    nid = node.get("id", "")
+    code, data = remote_node_request(node, "GET", "/api/sync/snapshot", timeout=6)
+    if code == 200 and isinstance(data, dict) and isinstance(data.get("users"), list):
+        rem_ts = int(data.get("server_ts") or local_ts)
+        offset = local_ts - rem_ts
+        if abs(offset) <= 2:
+            offset = 0
+        norm_users = []
+        for u in data["users"]:
+            if not isinstance(u, dict) or not u.get("username"):
+                continue
+            u_copy = dict(u)
+            u_copy["updated_at"] = max(1, int(u.get("updated_at") or 1) + offset)
+            norm_users.append(u_copy)
+        norm_tombs = {}
+        for k, v in (data.get("tombstones") or {}).items():
+            norm_tombs[k] = max(1, int(v or 1) + offset)
+        return {
+            "id": nid,
+            "node": node,
+            "ok": True,
+            "supports_sync_api": True,
+            "node_uuid": data.get("node_uuid", ""),
+            "users": norm_users,
+            "tombstones": norm_tombs,
+        }
+    if code == 404:
+        # Backward-compatible fallback if remote node has not updated panel.py yet
+        c2, d2 = remote_node_request(node, "GET", "/api/users", timeout=6)
+        if c2 == 200 and isinstance(d2, dict) and isinstance(d2.get("users"), list):
+            legacy_users = []
+            for u in d2["users"]:
+                if not isinstance(u, dict) or not u.get("username"):
+                    continue
+                legacy_users.append({
+                    "username": u["username"],
+                    "password": u.get("password", ""),
+                    "expire_date": u.get("expire_date", "Never"),
+                    "conn_limit": int(u.get("conn_limit", 1) or 1),
+                    "bandwidth_gb": float(u.get("bandwidth_gb", 0.0) or 0.0),
+                    "daily_bandwidth_gb": float(u.get("daily_bandwidth_gb", 0.0) or 0.0),
+                    "account_type": u.get("account_type") or "web",
+                    "owner": u.get("owner") or "admin",
+                    "admin_locked": False,
+                    "updated_at": 1,
+                })
+            return {
+                "id": nid,
+                "node": node,
+                "ok": True,
+                "supports_sync_api": False,
+                "node_uuid": "",
+                "users": legacy_users,
+                "tombstones": {},
+            }
+    err_msg = data.get("error", f"HTTP {code}") if isinstance(data, dict) else f"HTTP {code}"
+    return {"id": nid, "node": node, "ok": False, "error": err_msg}
+
+def sync_all_nodes(force=False):
+    if not sync_run_lock.acquire(blocking=force):
+        st = get_sync_status()
+        return {"success": True, "skipped": True, "summary": "Sync already in progress", **st}
+    try:
+        local_snap = get_local_sync_snapshot()
+        if not force and not local_snap["sync_enabled"]:
+            return {"success": True, "skipped": True, "nodes": [], "summary": "Auto-sync is paused"}
+        nodes = [n for n in load_nodes() if n.get("enabled", True)]
+        if not nodes:
+            return {"success": True, "nodes": [], "summary": "No remote nodes configured"}
+
+        local_ts = local_snap["server_ts"]
+        with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as ex:
+            fetched = list(ex.map(lambda n: _fetch_remote_sync_snapshot(n, local_ts), nodes))
+
+        online_snaps = []
+        node_reports = []
+        for item in fetched:
+            if not item.get("ok"):
+                node_reports.append({"id": item["id"], "ok": False, "error": item.get("error", "Offline"), "created": 0, "updated": 0, "deleted": 0})
+                continue
+            if item.get("node_uuid") and item["node_uuid"] == local_snap["node_uuid"]:
+                node_reports.append({"id": item["id"], "ok": True, "skipped": "self", "created": 0, "updated": 0, "deleted": 0})
+                continue
+            online_snaps.append(item)
+
+        if not online_snaps:
+            summary = f"0/{len(nodes)} node(s) reachable"
+            with sync_state_lock:
+                st = _load_sync_state_locked()
+                st["last_sync_ts"] = int(time.time())
+                st["last_sync_summary"] = summary
+                _save_sync_state_locked(st)
+            return {"success": True, "nodes": node_reports, "summary": summary}
+
+        # Merge tombstones across Local + all online nodes
+        merged_tombstones = dict(local_snap["tombstones"])
+        for rsnap in online_snaps:
+            for un, ts_val in rsnap["tombstones"].items():
+                if un not in PROTECTED_SYSTEM_USERS:
+                    merged_tombstones[un] = max(int(merged_tombstones.get(un, 0)), int(ts_val))
+
+        # Merge users across Local + all online nodes (Last-Write-Wins, ties favor Local)
+        candidates = {}
+        all_sources = [("local", local_snap["users"])] + [(rs["id"], rs["users"]) for rs in online_snaps]
+        for src_id, ulist in all_sources:
+            is_local = 1 if src_id == "local" else 0
+            for u in ulist:
+                un = u["username"]
+                if un in PROTECTED_SYSTEM_USERS:
+                    continue
+                rank = (int(u.get("updated_at", 1)), is_local)
+                prev = candidates.get(un)
+                if prev is None or rank > prev[0]:
+                    candidates[un] = (rank, u)
+
+        desired_users = {}
+        for un, (rank, best_u) in candidates.items():
+            best_ts = rank[0]
+            tomb_ts = int(merged_tombstones.get(un, 0))
+            if tomb_ts > best_ts:
+                continue
+            merged_tombstones.pop(un, None)
+            desired_users[un] = best_u
+
+        # Apply diff to Local first
+        local_map = {u["username"]: u for u in local_snap["users"]}
+        local_upserts = [u for un, u in desired_users.items() if un not in local_map or _user_sync_differs(local_map[un], u)]
+        local_deletes = [un for un in local_map if un not in desired_users]
+        local_res = apply_sync_operations(local_upserts, local_deletes, merged_tombstones)
+        total_created = local_res["created"]
+        total_updated = local_res["updated"]
+        total_deleted = local_res["deleted"]
+
+        # Apply diff to each online remote node
+        for rsnap in online_snaps:
+            node = rsnap["node"]
+            nid = rsnap["id"]
+            rem_map = {u["username"]: u for u in rsnap["users"]}
+            rem_upserts = [u for un, u in desired_users.items() if un not in rem_map or _user_sync_differs(rem_map[un], u)]
+            rem_deletes = [un for un in rem_map if un not in desired_users]
+            rem_tombs = rsnap["tombstones"]
+            has_new_tombs = any(int(rem_tombs.get(k, 0)) < int(v) for k, v in merged_tombstones.items())
+
+            if not rem_upserts and not rem_deletes and not has_new_tombs:
+                node_reports.append({"id": nid, "ok": True, "created": 0, "updated": 0, "deleted": 0})
+                continue
+
+            if rsnap["supports_sync_api"]:
+                rc, rresp = remote_node_request(
+                    node,
+                    "POST",
+                    "/api/sync/apply",
+                    {"upserts": rem_upserts, "deletes": rem_deletes, "tombstones": merged_tombstones},
+                    timeout=15,
+                )
+                if rc == 200 and isinstance(rresp, dict):
+                    c_n = int(rresp.get("created", 0))
+                    u_n = int(rresp.get("updated", 0))
+                    d_n = int(rresp.get("deleted", 0))
+                    total_created += c_n
+                    total_updated += u_n
+                    total_deleted += d_n
+                    node_reports.append({"id": nid, "ok": True, "created": c_n, "updated": u_n, "deleted": d_n})
+                else:
+                    err_m = rresp.get("error", f"HTTP {rc}") if isinstance(rresp, dict) else f"HTTP {rc}"
+                    node_reports.append({"id": nid, "ok": False, "error": err_m, "created": 0, "updated": 0, "deleted": 0})
+            else:
+                c_n = u_n = d_n = 0
+                today_d = datetime.now().date()
+                for un in rem_deletes:
+                    rc, _ = remote_node_request(node, "DELETE", f"/api/users/{un}", timeout=10)
+                    if rc == 200:
+                        d_n += 1
+                for u in rem_upserts:
+                    un = u["username"]
+                    days_left = 30
+                    if u.get("expire_date") and u["expire_date"] != "Never":
+                        try:
+                            exp_d = datetime.strptime(u["expire_date"], "%Y-%m-%d").date()
+                            days_left = max(1, min(3650, (exp_d - today_d).days))
+                        except ValueError:
+                            days_left = 30
+                    if un not in rem_map:
+                        rc, _ = remote_node_request(node, "POST", "/api/users", {
+                            "username": un,
+                            "password": u["password"],
+                            "days": days_left,
+                            "conn_limit": u["conn_limit"],
+                            "bandwidth_gb": u["bandwidth_gb"],
+                            "daily_bandwidth_gb": u["daily_bandwidth_gb"],
+                        }, timeout=10)
+                        if rc == 200:
+                            c_n += 1
+                    else:
+                        rc, _ = remote_node_request(node, "PUT", f"/api/users/{un}", {
+                            "password": u["password"],
+                            "days": days_left,
+                            "conn_limit": u["conn_limit"],
+                            "bandwidth_gb": u["bandwidth_gb"],
+                            "daily_bandwidth_gb": u["daily_bandwidth_gb"],
+                        }, timeout=10)
+                        if rc == 200:
+                            u_n += 1
+                total_created += c_n
+                total_updated += u_n
+                total_deleted += d_n
+                node_reports.append({"id": nid, "ok": True, "created": c_n, "updated": u_n, "deleted": d_n})
+
+        ok_nodes = sum(1 for r in node_reports if r.get("ok"))
+        summary = f"Synced {ok_nodes}/{len(nodes)} node(s) (+{total_created} created, ~{total_updated} updated, -{total_deleted} deleted)"
+        with sync_state_lock:
+            st = _load_sync_state_locked()
+            st["last_sync_ts"] = int(time.time())
+            st["last_sync_summary"] = summary
+            _save_sync_state_locked(st)
+        return {
+            "success": True,
+            "local": local_res,
+            "nodes": node_reports,
+            "total_shared_users": len(desired_users),
+            "summary": summary,
+        }
+    finally:
+        sync_run_lock.release()
+
+def trigger_sync_async():
+    if not os.path.exists(NODES_FILE):
+        return
+    def _worker():
+        time.sleep(0.25)
+        try:
+            sync_all_nodes(force=False)
+        except Exception as e:
+            print(f"[sync] async sync error: {e}", file=sys.stderr)
+    threading.Thread(target=_worker, daemon=True).start()
+
+def _background_sync_loop():
+    while True:
+        time.sleep(15)
+        try:
+            if not os.path.exists(NODES_FILE):
+                continue
+            st = get_sync_status()
+            if not st["sync_enabled"] or st["node_count"] == 0:
+                continue
+            if int(time.time()) - st["last_sync_ts"] >= st["sync_interval_sec"]:
+                sync_all_nodes(force=False)
+        except Exception as e:
+            print(f"[sync] periodic sync error: {e}", file=sys.stderr)
+
 # --- STRIKE SYSTEM ---
 def get_strike_config():
     cfg = {
@@ -1011,12 +1689,19 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 do_check = qs.get("check", ["0"])[0] == "1"
                 nodes = load_nodes()
                 if do_check and nodes:
-                    from concurrent.futures import ThreadPoolExecutor
                     with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as ex:
                         out = list(ex.map(check_node_status, nodes))
                 else:
                     out = [sanitize_node(n) for n in nodes]
-                self.send_json(200, {"nodes": out})
+                self.send_json(200, {"nodes": out, "sync": get_sync_status()})
+            elif api_path == "/api/nodes/sync/status":
+                if not self._require_admin(session):
+                    return
+                self.send_json(200, get_sync_status())
+            elif api_path == "/api/sync/snapshot":
+                if not self._require_admin(session):
+                    return
+                self.send_json(200, get_local_sync_snapshot())
             elif api_path.startswith("/api/nodes/") and api_path.endswith("/status"):
                 if not self._require_admin(session):
                     return
@@ -1141,6 +1826,21 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             if not self._require_admin(session):
                 return
             self.handle_post_node(body, session)
+        elif path == "/api/nodes/sync":
+            if not self._require_admin(session):
+                return
+            res = sync_all_nodes(force=True)
+            log_audit(session.get("username", ""), "nodes_sync", detail=res.get("summary", ""), ip=self._client_ip())
+            self.send_json(200, res)
+        elif path == "/api/sync/apply":
+            if not self._require_admin(session):
+                return
+            res = apply_sync_operations(
+                upserts=body.get("upserts"),
+                deletes=body.get("deletes"),
+                tombstones=body.get("tombstones"),
+            )
+            self.send_json(200, res)
         elif path.startswith("/api/nodes/") and path.endswith("/action"):
             if not self._require_admin(session):
                 return
@@ -1229,6 +1929,18 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 save_strike_config(enabled, win, tlock, thresh)
                 log_audit(session.get("username", ""), "strikes_config_update", detail=f"en={enabled},win={win},lock={tlock},ban={thresh}", ip=self._client_ip())
                 self.send_json(200, {"success": True, "config": get_strike_config()})
+            except Exception as e:
+                self.send_json(400, {"error": str(e)})
+        elif path == "/api/nodes/sync/config":
+            if not self._require_admin(session):
+                return
+            try:
+                st = update_sync_config(
+                    sync_enabled=body["sync_enabled"] if "sync_enabled" in body else None,
+                    sync_interval_sec=body["sync_interval_sec"] if "sync_interval_sec" in body else None,
+                )
+                log_audit(session.get("username", ""), "nodes_sync_config", detail=f"en={st['sync_enabled']},sec={st['sync_interval_sec']}", ip=self._client_ip())
+                self.send_json(200, {"success": True, "sync": st})
             except Exception as e:
                 self.send_json(400, {"error": str(e)})
         elif path.startswith("/api/resellers/"):
@@ -1707,6 +2419,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     write_resellers(resellers)
             
             log_audit(session.get("username", ""), "user_create", target=un, detail=f"days={days},conn={conn},bw={bw}", ip=self._client_ip())
+            record_user_sync_upsert(un)
             self.send_json(200, new_u)
         except Exception as e:
             self.send_json(400, {"error": str(e)})
@@ -1781,6 +2494,8 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     write_resellers(resellers)
             
             log_audit(session.get("username", ""), "user_bulk_create", detail=f"prefix={prefix},count={len(created)}", ip=self._client_ip())
+            if created:
+                record_user_sync_upsert([u["username"] for u in created])
             self.send_json(200, {"users": created})
         except Exception as e:
             self.send_json(400, {"error": str(e)})
@@ -1836,6 +2551,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     write_resellers(resellers)
             
             log_audit(session.get("username", ""), "user_trial_create", target=un, detail=f"hours={hours}", ip=self._client_ip())
+            record_user_sync_upsert(un)
             self.send_json(200, new_u)
         except Exception as e:
             self.send_json(400, {"error": str(e)})
@@ -1896,7 +2612,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 if new_dbw == 0 or d_used_b < int(new_dbw * 1073741824):
                     _safe_remove(os.path.join(BW_DIR, f"{username}.daily_locked"))
 
-            if (new_bw is not None or new_dbw is not None or new_days is not None) and not _is_bw_locked(username) and not _is_strike_locked(username):
+            if (new_bw is not None or new_dbw is not None or new_days is not None) and not _is_admin_locked(username) and not _is_bw_locked(username) and not _is_strike_locked(username):
                 run_cmd(["usermod", "-U", username], ignore_errors=True)
 
             lines = []
@@ -1915,6 +2631,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 write_resellers(resellers)
 
         log_audit(session.get("username", ""), "user_edit", target=username, detail=",".join(sorted(body.keys())), ip=self._client_ip())
+        record_user_sync_upsert(username)
         self.send_json(200, u)
 
     def handle_delete_user(self, username, session):
@@ -1931,6 +2648,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                             
         remove_user_artifacts(username)
         log_audit(session.get("username", ""), "user_delete", target=username, ip=self._client_ip())
+        record_user_sync_delete(username)
         refresh_ssh_banner_config()
         
         self.send_json(200, {"success": True})
@@ -1940,22 +2658,27 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             return self.send_json(403, {"error": "Access denied"})
 
         if action == "lock":
+            os.makedirs(BW_DIR, exist_ok=True)
+            with open(os.path.join(BW_DIR, f"{username}.admin_locked"), "w", encoding="utf-8") as f:
+                f.write("1\n")
             run_cmd(["usermod", "-L", username])
             run_cmd(["killall", "-u", username, "-9"], ignore_errors=True)
             log_audit(session.get("username", ""), "user_lock", target=username, ip=self._client_ip())
+            record_user_sync_upsert(username)
             self.send_json(200, {"success": True})
             
         elif action == "unlock":
             run_cmd(["usermod", "-U", username])
-            for ext in ("bw_locked", "conn_locked", "daily_locked", "strike_until", "strike_banned"):
+            for ext in ("admin_locked", "bw_locked", "conn_locked", "daily_locked", "strike_until", "strike_banned"):
                 _safe_remove(os.path.join(BW_DIR, f"{username}.{ext}"))
             log_audit(session.get("username", ""), "user_unlock", target=username, ip=self._client_ip())
+            record_user_sync_upsert(username)
             self.send_json(200, {"success": True})
 
         elif action == "reset-strikes":
             for ext in ("strikes", "strike_until", "strike_banned"):
                 _safe_remove(os.path.join(BW_DIR, f"{username}.{ext}"))
-            if not _is_bw_locked(username):
+            if not _is_admin_locked(username) and not _is_bw_locked(username):
                 run_cmd(["usermod", "-U", username], ignore_errors=True)
             log_audit(session.get("username", ""), "user_reset_strikes", target=username, ip=self._client_ip())
             self.send_json(200, {"success": True})
@@ -1984,7 +2707,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     return self.send_json(404, {"error": "User not found"})
                 u["expire_date"] = calculate_expire_date(days, base_date_str=u.get("expire_date"))
                 run_cmd(["chage", "-E", u["expire_date"], username])
-                if not _is_bw_locked(username) and not _is_strike_locked(username):
+                if not _is_admin_locked(username) and not _is_bw_locked(username) and not _is_strike_locked(username):
                     run_cmd(["usermod", "-U", username], ignore_errors=True)
                 
                 lines = []
@@ -2002,6 +2725,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     write_resellers(resellers)
 
             log_audit(session.get("username", ""), "user_renew", target=username, detail=f"days={days},exp={u['expire_date']}", ip=self._client_ip())
+            record_user_sync_upsert(username)
             self.send_json(200, {"success": True, "expire_date": u["expire_date"]})
 
         elif action == "kick":
@@ -2029,7 +2753,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 f.write("0")
             for ext in ("bw_locked", "conn_locked", "daily_locked"):
                 _safe_remove(os.path.join(BW_DIR, f"{username}.{ext}"))
-            if not _is_strike_locked(username):
+            if not _is_admin_locked(username) and not _is_strike_locked(username):
                 run_cmd(["usermod", "-U", username], ignore_errors=True)
             log_audit(session.get("username", ""), "user_reset_bw", target=username, ip=self._client_ip())
             self.send_json(200, {"success": True})
@@ -2059,6 +2783,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         save_nodes(nodes)
         if session:
             log_audit(session.get("username", ""), "node_add", target=nid, detail=f"url={url}", ip=self._client_ip())
+        trigger_sync_async()
         self.send_json(200, {"success": True, "node": sanitize_node(node)})
 
     def handle_node_action(self, nid, body, session=None):
@@ -2073,6 +2798,8 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         code, resp = remote_node_request(node, method, path, body=payload)
         if session and method != "GET":
             log_audit(session.get("username", ""), "node_action", target=nid, detail=f"{method} {path} rc={code}", ip=self._client_ip())
+            if code == 200 and path.startswith("/api/users"):
+                trigger_sync_async()
         self.send_json(code if 100 <= code <= 599 else 502, resp)
 
     def handle_get_protocols(self):
@@ -2387,6 +3114,8 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                         line for line in lines
                         if not (line.strip() and line.strip().split(":")[0] in owned_names)
                     ])
+            if owned:
+                record_user_sync_delete([u["username"] for u in owned])
 
         del resellers[idx]
         write_resellers(resellers)
@@ -2409,6 +3138,8 @@ def main():
     port = int(port_raw) if str(port_raw).isdigit() else PORT
     server_address = (bind_host, port)
     httpd = ThreadingHTTPServer(server_address, PanelAPIHandler)
+    threading.Thread(target=_background_sync_loop, daemon=True).start()
+    trigger_sync_async()
     print(f"Starting Kabuti Autoscript Panel v{APP_VERSION} on {bind_host}:{port}...", flush=True)
     try:
         httpd.serve_forever()

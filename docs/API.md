@@ -44,11 +44,16 @@ Generate or rotate an API key via CLI (`menu → [21] → [6]`) or Web Panel (`S
 | `GET` | `/api/protocols` | Admin | Daemon status list |
 | `POST` | `/api/protocols/{service}/restart` | Admin | Restart allowlisted daemon |
 | `GET` | `/api/proxy/health` | Admin | Live Kabuti Proxy `/healthz` stats |
-| `GET` | `/api/nodes` | Admin | List registered remote VPS nodes (`?check=1` fetches live status; never exposes API keys) |
-| `POST` | `/api/nodes` | Admin | Register remote node (`id`, `name`, `url`, `api_key`, optional `country`) |
+| `GET` | `/api/nodes` | Admin | List registered remote VPS nodes (`?check=1` fetches live status + sync info; never exposes API keys) |
+| `POST` | `/api/nodes` | Admin | Register remote node (`id`, `name`, `url`, `api_key`, optional `country`) & trigger auto-sync |
 | `GET` | `/api/nodes/{id}/status` | Admin | Check live health/user stats of one remote node |
 | `POST` | `/api/nodes/{id}/action` | Admin | Proxy `{method, path, body}` to remote node (blocks `..`, `://`, and `/api/nodes` recursion) |
 | `DELETE` | `/api/nodes/{id}` | Admin | Remove a registered remote node |
+| `GET` | `/api/nodes/sync/status` | Admin | Multi-node shared-user sync status, interval, and last summary |
+| `POST` | `/api/nodes/sync` | Admin | Run immediate bidirectional user & deletion sync across all online nodes |
+| `PUT` | `/api/nodes/sync/config` | Admin | Configure `{sync_enabled, sync_interval_sec}` |
+| `GET` | `/api/sync/snapshot` | Admin | Node local user & deletion-tombstone snapshot for inter-node sync |
+| `POST` | `/api/sync/apply` | Admin | Apply batch `{upserts, deletes, tombstones}` on a node |
 | `GET` | `/api/strikes` | Admin | Strike config, active offenders, and latest 50 strike events |
 | `PUT` | `/api/strikes/config` | Admin | Update `{enabled, window_min, temp_lock_min, ban_threshold}` |
 | `GET` | `/api/audit` | Admin | Latest 100 audit events |

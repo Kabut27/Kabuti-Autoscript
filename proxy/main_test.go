@@ -305,3 +305,29 @@ func TestHalfOpenClientDrainAfterUpstreamCloses(t *testing.T) {
 		t.Fatalf("half-open connection took too long to drain: %v", elapsed)
 	}
 }
+
+func TestGracefulShutdownWithActiveTunnel(t *testing.T) {
+	echoPort, stopEcho := startEchoServer(t)
+	defer stopEcho()
+
+	addr, stopProxy := startTestProxy(t, config{defaultPort: echoPort, idleTimeout: 30 * time.Minute})
+
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	_, _ = io.WriteString(conn, "GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\r\n")
+	buf := make([]byte, 512)
+	if _, err := conn.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+
+	// Shutdown must complete within ~1.5s even while long-lived tunnel is active (not hang 90s for SIGKILL).
+	start := time.Now()
+	stopProxy()
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("graceful shutdown hung with active tunnel: %v", elapsed)
+	}
+}

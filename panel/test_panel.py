@@ -4,12 +4,102 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from unittest import mock
 
 import panel as P
+
+
+class _StatefulRemoteSyncServer:
+    """Simulates a remote Kabuti Autoscript node implementing /api/sync/snapshot and /api/sync/apply."""
+
+    def __init__(self, initial_users=None):
+        self.node_uuid = "remote_uuid_px_12345"
+        self.users = {}
+        for u in (initial_users or []):
+            self.users[u["username"]] = dict(u)
+        self.tombstones = {}
+        self.lock = threading.Lock()
+
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/api/sync/snapshot":
+                    with outer.lock:
+                        return self._send(
+                            200,
+                            {
+                                "node_uuid": outer.node_uuid,
+                                "server_ts": int(time.time()),
+                                "sync_enabled": True,
+                                "users": list(outer.users.values()),
+                                "tombstones": dict(outer.tombstones),
+                            },
+                        )
+                if self.path == "/api/dashboard":
+                    with outer.lock:
+                        return self._send(
+                            200,
+                            {
+                                "version": "1.3.0",
+                                "user_count": len(outer.users),
+                                "online_sessions": 0,
+                                "ram_percent": 15,
+                                "disk_percent": 10,
+                                "cpu_load_1m": 0.05,
+                            },
+                        )
+                self._send(404, {"error": "not found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                if self.path == "/api/sync/apply":
+                    created = updated = deleted = 0
+                    with outer.lock:
+                        for un in body.get("deletes") or []:
+                            if un in outer.users:
+                                del outer.users[un]
+                                deleted += 1
+                        for u in body.get("upserts") or []:
+                            un = u["username"]
+                            if un in outer.users:
+                                outer.users[un] = dict(u)
+                                updated += 1
+                            else:
+                                outer.users[un] = dict(u)
+                                created += 1
+                            outer.tombstones.pop(un, None)
+                        for k, v in (body.get("tombstones") or {}).items():
+                            if k not in outer.users:
+                                outer.tombstones[k] = max(int(v), int(outer.tombstones.get(k, 0)))
+                    return self._send(
+                        200, {"success": True, "created": created, "updated": updated, "deleted": deleted}
+                    )
+                self._send(404, {"error": "not found"})
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
 
 
 class _MockNodeHandler(http.server.BaseHTTPRequestHandler):
@@ -53,6 +143,8 @@ class PanelAPITests(unittest.TestCase):
         P.SESSION_FILE = os.path.join(base, "sessions.json")
         P.AUDIT_LOG = os.path.join(base, "audit.log")
         P.NODES_FILE = os.path.join(base, "nodes.json")
+        P.SYNC_STATE_FILE = os.path.join(base, "sync_state.json")
+        P.SYNC_EVENTS_LOG = os.path.join(base, "sync_events.log")
         P.STRIKES_CONF = os.path.join(base, "strikes.conf")
         P.STRIKE_EVENTS_LOG = os.path.join(base, "strike_events.log")
         P.HTML_FILE = os.path.join(os.path.dirname(__file__), "index.html")
@@ -287,6 +379,119 @@ class PanelAPITests(unittest.TestCase):
                 "POST", "/api/nodes/node1/action", {"method": "GET", "path": bad}
             )
             self.assertEqual(st, 400, f"Expected 400 for {bad}")
+
+    def test_bidirectional_multi_node_user_sync_and_tombstone_deletes(self):
+        now = int(time.time())
+        rem = _StatefulRemoteSyncServer(
+            initial_users=[
+                {
+                    "username": "px_user1",
+                    "password": "px1",
+                    "expire_date": "2028-03-01",
+                    "conn_limit": 2,
+                    "bandwidth_gb": 25.0,
+                    "daily_bandwidth_gb": 0.0,
+                    "account_type": "cli",
+                    "owner": "admin",
+                    "admin_locked": False,
+                    "updated_at": now - 50,
+                },
+                {
+                    "username": "px_user2",
+                    "password": "px2",
+                    "expire_date": "2028-04-01",
+                    "conn_limit": 1,
+                    "bandwidth_gb": 0.0,
+                    "daily_bandwidth_gb": 5.0,
+                    "account_type": "web",
+                    "owner": "admin",
+                    "admin_locked": False,
+                    "updated_at": now - 40,
+                },
+            ]
+        )
+        self.addCleanup(rem.close)
+
+        # Pause auto-trigger while registering node so we can assert deterministic step-by-step syncs
+        st, _, _ = self.req("PUT", "/api/nodes/sync/config", {"sync_enabled": False})
+        self.assertEqual(st, 200)
+
+        st, _, _ = self.req(
+            "POST",
+            "/api/nodes",
+            {
+                "id": "px1",
+                "name": "PX Node",
+                "url": f"http://127.0.0.1:{rem.port}",
+                "api_key": "kbt_px_remote_key",
+                "country": "TZ",
+            },
+        )
+        self.assertEqual(st, 200)
+
+        # 1. Initial union sync: Local has alice; Remote has px_user1, px_user2 -> BOTH must get all 3!
+        st, s1, _ = self.req("POST", "/api/nodes/sync", {})
+        self.assertEqual(st, 200, s1)
+        local_names = {u["username"] for u in P.read_db()}
+        self.assertEqual(local_names, {"alice", "px_user1", "px_user2"})
+        self.assertEqual(set(rem.users.keys()), {"alice", "px_user1", "px_user2"})
+        self.assertEqual(rem.users["alice"]["expire_date"], "2028-01-10")
+
+        # 2. Create new_vip on Local & lock alice -> sync pushes both to Remote
+        st, _, _ = self.req(
+            "POST",
+            "/api/users",
+            {"username": "new_vip", "password": "vip_pw", "days": 30, "conn_limit": 3, "bandwidth_gb": 50},
+        )
+        self.assertEqual(st, 200)
+        st, _, _ = self.req("POST", "/api/users/alice/lock", {})
+        self.assertEqual(st, 200)
+
+        st, s2, _ = self.req("POST", "/api/nodes/sync", {})
+        self.assertEqual(st, 200, s2)
+        self.assertIn("new_vip", rem.users)
+        self.assertEqual(rem.users["new_vip"]["password"], "vip_pw")
+        self.assertEqual(rem.users["new_vip"]["conn_limit"], 3)
+        self.assertTrue(rem.users["alice"]["admin_locked"])
+
+        # 3. Delete px_user1 on Local -> tombstone deletes px_user1 on Remote (does NOT re-import!)
+        st, _, _ = self.req("DELETE", "/api/users/px_user1")
+        self.assertEqual(st, 200)
+        st, s3, _ = self.req("POST", "/api/nodes/sync", {})
+        self.assertEqual(st, 200, s3)
+        self.assertNotIn("px_user1", {u["username"] for u in P.read_db()})
+        self.assertNotIn("px_user1", rem.users)
+
+        # 4. Delete px_user2 on Remote (newer tombstone) -> sync deletes px_user2 on Local too!
+        with rem.lock:
+            del rem.users["px_user2"]
+            rem.tombstones["px_user2"] = int(time.time()) + 5
+        st, s4, _ = self.req("POST", "/api/nodes/sync", {})
+        self.assertEqual(st, 200, s4)
+        self.assertNotIn("px_user2", {u["username"] for u in P.read_db()})
+
+        # 5. Simulate CLI deletion of new_vip via SYNC_EVENTS_LOG -> deletes new_vip on Remote!
+        with open(P.DB_FILE, "r", encoding="utf-8") as f:
+            kept = [ln for ln in f.readlines() if not ln.startswith("new_vip:")]
+        with open(P.DB_FILE, "w", encoding="utf-8") as f:
+            f.writelines(kept)
+        with open(P.SYNC_EVENTS_LOG, "a", encoding="utf-8") as f:
+            f.write(f"delete\tnew_vip\t{int(time.time()) + 10}\n")
+        st, s5, _ = self.req("POST", "/api/nodes/sync", {})
+        self.assertEqual(st, 200, s5)
+        self.assertNotIn("new_vip", rem.users)
+
+        # 6. Re-creating px_user1 later clears its tombstone and restores it on both nodes
+        st, _, _ = self.req(
+            "POST",
+            "/api/users",
+            {"username": "px_user1", "password": "reborn_pw", "days": 20, "conn_limit": 1},
+        )
+        self.assertEqual(st, 200)
+        st, s6, _ = self.req("POST", "/api/nodes/sync", {})
+        self.assertEqual(st, 200, s6)
+        self.assertIn("px_user1", {u["username"] for u in P.read_db()})
+        self.assertEqual(rem.users["px_user1"]["password"], "reborn_pw")
 
 
 if __name__ == "__main__":

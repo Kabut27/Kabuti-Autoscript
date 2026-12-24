@@ -55,6 +55,8 @@ type server struct {
 	rejected    atomic.Uint64
 	bufPool     sync.Pool
 	wg          sync.WaitGroup
+	mu          sync.Mutex
+	conns       map[net.Conn]struct{}
 }
 
 type portList []string
@@ -195,12 +197,35 @@ func newServer(cfg config, logger *log.Logger) *server {
 	return &server{
 		cfg:    cfg,
 		logger: logger,
+		conns:  make(map[net.Conn]struct{}),
 		bufPool: sync.Pool{
 			New: func() any {
 				b := make([]byte, defaultRelaySize)
 				return &b
 			},
 		},
+	}
+}
+
+func (s *server) trackConn(c net.Conn, add bool) {
+	s.mu.Lock()
+	if add {
+		s.conns[c] = struct{}{}
+	} else {
+		delete(s.conns, c)
+	}
+	s.mu.Unlock()
+}
+
+func (s *server) closeAllConns() {
+	s.mu.Lock()
+	list := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		list = append(list, c)
+	}
+	s.mu.Unlock()
+	for _, c := range list {
+		_ = c.Close()
 	}
 }
 
@@ -317,6 +342,8 @@ func (s *server) resolveBackendPort(headers map[string]string) (int, int, string
 func (s *server) handleConn(client net.Conn) {
 	defer s.wg.Done()
 	defer client.Close()
+	s.trackConn(client, true)
+	defer s.trackConn(client, false)
 
 	if cur := s.activeConns.Add(1); cur > s.cfg.maxConns {
 		s.activeConns.Add(-1)
@@ -497,7 +524,17 @@ func (s *server) serve(ctx context.Context, listeners []net.Listener) {
 		}(ln)
 	}
 	acceptWG.Wait()
-	s.wg.Wait()
+	wgDone := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(wgDone)
+	}()
+	select {
+	case <-wgDone:
+	case <-time.After(1500 * time.Millisecond):
+		s.closeAllConns()
+		<-wgDone
+	}
 }
 
 func main() {

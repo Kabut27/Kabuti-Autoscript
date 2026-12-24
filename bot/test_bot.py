@@ -118,6 +118,12 @@ class BotTests(unittest.TestCase):
         self.assertIn("Removed", del_msg)
         self.assertEqual(kabuti_bot.get_active_node(111)["id"], "local")
 
+        panel.routes[("POST", "/api/nodes/sync")] = (200, {"success": True, "summary": "Synced 1/1 node(s) (+2 created, ~0 updated, -1 deleted)"})
+        sync_txt, _ = kabuti_bot.handle_command_with_kb("/sync", panel, chat_id=111)
+        self.assertIn("Synced 1/1 node(s)", sync_txt)
+        cb_sync_txt, _ = kabuti_bot.handle_callback("nd:sync", 111, panel)
+        self.assertIn("+2 created", cb_sync_txt)
+
     def test_strikes_view_reset_and_alerts(self):
         panel = FakePanel({
             ("GET", "/api/strikes"): (200, {

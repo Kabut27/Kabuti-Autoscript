@@ -205,6 +205,7 @@ class TelegramClient:
             {"command": "bulk", "description": "Bulk create: /bulk pfx qty days"},
             {"command": "online", "description": "Live SSH sessions & kick"},
             {"command": "nodes", "description": "Switch/manage VPS nodes"},
+            {"command": "sync", "description": "Sync shared users across all nodes"},
             {"command": "strikes", "description": "Multi-login strikes & locks"},
             {"command": "resellers", "description": "Manage resellers & credits"},
             {"command": "services", "description": "Service status & restart"},
@@ -627,7 +628,16 @@ def build_nodes_view(local_panel, chat_id):
                     f"<i>{html_esc(n.get('error', 'offline'))}</i>"
                 )
             rows.append([{"text": f"{'🟢' if n.get('online') else '🔴'} {n.get('name', nid)}{mark}", "callback_data": f"nd:use:{nid}"}])
-    lines.append("\n<i>Add: /addnode &lt;id&gt; &lt;name&gt; &lt;url&gt; &lt;api_key&gt; [cc]\nRemove: /delnode &lt;id&gt;</i>")
+    sy = d.get("sync", {}) if code == 200 and isinstance(d, dict) else {}
+    if sy:
+        en_lbl = "ON" if sy.get("sync_enabled", True) else "PAUSED"
+        lines.append(f"\n🔄 <b>Auto-Sync Users:</b> <code>{en_lbl}</code> — <i>{html_esc(sy.get('last_sync_summary', 'Ready'))}</i>")
+    lines.append("\n<i>Add: /addnode &lt;id&gt; &lt;name&gt; &lt;url&gt; &lt;api_key&gt; [cc]\nRemove: /delnode &lt;id&gt; | Sync: /sync</i>")
+    if nodes:
+        rows.append([
+            {"text": "🔄 Sync Users Now", "callback_data": "nd:sync"},
+            {"text": "⏸ Pause Sync" if sy.get("sync_enabled", True) else "▶️ Enable Sync", "callback_data": "nd:synctog"},
+        ])
     rows.append([{"text": "🔄 Refresh", "callback_data": "nd:list"}, {"text": "🏠 Menu", "callback_data": "home"}])
     return "\n".join(lines), {"inline_keyboard": rows}
 
@@ -821,6 +831,16 @@ def handle_callback(data, chat_id, panel, tg=None):
         clear_state(chat_id)
         return home_view(chat_id)
     if data == "nd:list":
+        return build_nodes_view(local_panel, chat_id)
+    if data == "nd:sync":
+        code, sres = local_panel.request("POST", "/api/nodes/sync", {}, timeout=25)
+        text, kb = build_nodes_view(local_panel, chat_id)
+        note = f"\n\n✅ {html_esc(sres.get('summary', 'Synced'))}" if code == 200 else f"\n\n❌ Sync failed: {html_esc(sres.get('error', 'Error'))}"
+        return text + note, kb
+    if data == "nd:synctog":
+        c0, st0 = local_panel.request("GET", "/api/nodes/sync/status")
+        cur_en = bool(st0.get("sync_enabled", True)) if c0 == 200 else True
+        local_panel.request("PUT", "/api/nodes/sync/config", {"sync_enabled": not cur_en})
         return build_nodes_view(local_panel, chat_id)
     if data.startswith("nd:use:"):
         target_id = data[7:]
@@ -1041,6 +1061,11 @@ def handle_command_with_kb(text, panel, tg=None, chat_id=None):
         return home_view(chat_id)
     if cmd == "/nodes":
         return build_nodes_view(local_panel, chat_id)
+    if cmd == "/sync":
+        code, sres = local_panel.request("POST", "/api/nodes/sync", {}, timeout=25)
+        text, kb = build_nodes_view(local_panel, chat_id)
+        note = f"\n\n✅ {html_esc(sres.get('summary', 'Synced'))}" if code == 200 else f"\n\n❌ Sync failed: {html_esc(sres.get('error', 'Error'))}"
+        return text + note, kb
     if cmd == "/node":
         if not args:
             return build_nodes_view(local_panel, chat_id)
