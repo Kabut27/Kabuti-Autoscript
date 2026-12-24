@@ -41,10 +41,10 @@ curl -fsSL -o uninstall.sh "https://raw.githubusercontent.com/Kabut27/Kabuti-Aut
 | **CLI Menu (`menu.sh`)** | 58-column mobile-friendly UI for users, trials, bulk create, limits, bandwidth, backups, Fail2Ban (`[24]`), BBR tuning (`[25]`), and diagnostics (`[22]`). |
 | **Kabuti Proxy (`proxy/`)** | Static Go async TCP/WebSocket SSH proxy (`amd64` & `arm64`) with `x-kabuti-backend-port`, loopback-only SSRF guard, partial payload support, and `/healthz`. |
 | **Web Control Panel (`panel/`)** | Hardened Python stdlib panel with `scrypt` auth, editable port & localhost bind, live sessions/kick, resellers, audit log, CSV export, and REST API (`kbt_...`). |
-| **Multi-Node Manager** | Link multiple Kabuti VPS servers via API key and switch between them directly from the Web Panel (`Server:` bar) or Telegram Bot (`/nodes`, `/node <id\|local>`). |
+| **Multi-Node & Auto-Sync** | Link multiple Kabuti VPS servers via API key with automatic bidirectional shared-user & deletion sync, plus live node switching in Web Panel & Telegram Bot (`/nodes`, `/sync`). |
 | **Smart Multi-Login Strikes** | Graduated anti-sharing (`[28]` / `/strikes`): Strike 1 kicks excess + logs warning, Strike 2+ temp-locks (auto-unlocks), Threshold+ auto-bans + Telegram alert. |
 | **Telegram Bot (`bot/`)** | Full inline control center (`[27]`): 5-step user wizard, customer cards, search, renew, limits, kick, resellers, service restarts, alerts & auto-backups. |
-| **Protocols & 3X-UI** | BadVPN, UDP Custom, ZiVPN, DNSTT, HAProxy Edge + Nginx (with Caddy/Nginx conflict guard & snippet generator), and 3X-UI chooser. |
+| **Protocols, Dropbear & 3X-UI** | Dual-engine OpenSSH (`:22`) + **Dropbear SSH** (`:109,:143` fast WS/CloudFront backend), BadVPN, UDP Custom, ZiVPN, DNSTT, HAProxy Edge + Nginx, and 3X-UI chooser. |
 
 ---
 

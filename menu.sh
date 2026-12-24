@@ -70,6 +70,9 @@ SSH_BANNER_FILE="/etc/bannerssh"
 KABUTIPROXY_SERVICE_FILE="/etc/systemd/system/kabutiproxy.service"
 KABUTIPROXY_BINARY="/usr/local/bin/kabutiproxy"
 KABUTIPROXY_CONFIG_FILE="$DB_DIR/kabutiproxy_config.conf"
+DROPBEAR_SERVICE_FILE="/etc/systemd/system/dropbear.service"
+DROPBEAR_CONFIG_FILE="$DB_DIR/dropbear.conf"
+DROPBEAR_SESSION_MAP="/run/kabuti-dropbear-sessions.map"
 LIMITER_SCRIPT="/usr/local/bin/kabuti-autoscript-limiter.sh"
 LIMITER_SERVICE="/etc/systemd/system/kabuti-autoscript-limiter.service"
 BANDWIDTH_DIR="$DB_DIR/bandwidth"
@@ -445,6 +448,80 @@ _record_sync_event() {
     chmod 600 "$SYNC_EVENTS_LOG" 2>/dev/null || true
 }
 
+_sync_dropbear_session_map() {
+    local -A db_active_starts=()
+    local -A db_cached_users=()
+    local -A db_cached_ips=()
+    local db_pid db_ppid db_st m_pid m_st m_user m_ip log_line l_pid l_user l_addr l_ip db_map_tmp
+    local need_scan=false
+    local db_re="dropbear\\[([0-9]+)\\]:.*[Aa]uth succeeded for '([^']+)' from ([^[:space:]]+)"
+
+    while read -r db_pid db_ppid; do
+        [[ "$db_pid" =~ ^[0-9]+$ && "$db_ppid" =~ ^[0-9]+$ ]] || continue
+        (( db_ppid == 1 )) && continue
+        if [[ -r "/proc/$db_pid/stat" ]]; then
+            db_st=$(sed 's/^.*)//' "/proc/$db_pid/stat" 2>/dev/null | awk '{print $20}')
+            [[ -n "$db_st" ]] && db_active_starts["$db_pid"]="$db_st"
+        fi
+    done < <(ps -C dropbear -o pid=,ppid= 2>/dev/null)
+
+    if (( ${#db_active_starts[@]} == 0 )); then
+        rm -f "$DROPBEAR_SESSION_MAP" 2>/dev/null || true
+        return 0
+    fi
+
+    if [[ -f "$DROPBEAR_SESSION_MAP" ]]; then
+        while IFS=$'\t' read -r m_pid m_st m_user m_ip; do
+            if [[ -n "${db_active_starts[$m_pid]+x}" && "${db_active_starts[$m_pid]}" == "$m_st" && -n "$m_user" ]]; then
+                db_cached_users["$m_pid"]="$m_user"
+                db_cached_ips["$m_pid"]="$m_ip"
+            fi
+        done < "$DROPBEAR_SESSION_MAP"
+    fi
+
+    for db_pid in "${!db_active_starts[@]}"; do
+        if [[ -z "${db_cached_users[$db_pid]+x}" ]]; then
+            need_scan=true
+            break
+        fi
+    done
+
+    if $need_scan; then
+        while IFS= read -r log_line; do
+            if [[ "$log_line" =~ $db_re ]]; then
+                l_pid="${BASH_REMATCH[1]}"
+                l_user="${BASH_REMATCH[2]}"
+                l_addr="${BASH_REMATCH[3]}"
+                if [[ -n "${db_active_starts[$l_pid]+x}" ]]; then
+                    l_ip="${l_addr%:*}"
+                    l_ip="${l_ip#::ffff:}"
+                    db_cached_users["$l_pid"]="$l_user"
+                    db_cached_ips["$l_pid"]="$l_ip"
+                fi
+            fi
+        done < <(journalctl -u dropbear --no-pager -n 600 -o cat 2>/dev/null)
+
+        db_map_tmp="${DROPBEAR_SESSION_MAP}.tmp.$$"
+        : > "$db_map_tmp" 2>/dev/null || return 0
+        for db_pid in "${!db_cached_users[@]}"; do
+            printf "%s\t%s\t%s\t%s\n" "$db_pid" "${db_active_starts[$db_pid]}" "${db_cached_users[$db_pid]}" "${db_cached_ips[$db_pid]:--}" >> "$db_map_tmp"
+        done
+        mv -f "$db_map_tmp" "$DROPBEAR_SESSION_MAP" 2>/dev/null || rm -f "$db_map_tmp" 2>/dev/null
+    fi
+}
+
+_kill_dropbear_user_sessions() {
+    local target_u="$1" m_pid m_st m_user m_ip
+    [[ -n "$target_u" ]] || return 0
+    _sync_dropbear_session_map
+    [[ -f "$DROPBEAR_SESSION_MAP" ]] || return 0
+    while IFS=$'\t' read -r m_pid m_st m_user m_ip; do
+        if [[ "$m_user" == "$target_u" && "$m_pid" =~ ^[0-9]+$ ]]; then
+            kill -9 "$m_pid" &>/dev/null || true
+        fi
+    done < "$DROPBEAR_SESSION_MAP"
+}
+
 _update_db_user_line() {
     local target_u="$1" new_p="$2" new_e="$3" new_l="$4" new_bw="$5" new_dbw="$6"
     [[ -f "$DB_FILE" ]] || return 1
@@ -529,6 +606,7 @@ delete_kabuti_autoscript_user_accounts() {
 
     for username in "${users_to_delete[@]}"; do
         [[ -n "$username" ]] || continue
+        _kill_dropbear_user_sessions "$username"
         killall -u "$username" -9 &>/dev/null
         pkill -9 -u "$username" &>/dev/null
         sleep 0.5
@@ -756,13 +834,14 @@ setup_limiter_service() {
     # Combined limiter + bandwidth monitoring
     cat > "$LIMITER_SCRIPT" << 'EOF'
 #!/bin/bash
-# Kabuti Autoscript limiter version 2026-12-24.3
+# Kabuti Autoscript limiter version 2026-12-24.4
 DB_FILE="/etc/kabuti-autoscript/users.db"
 BW_DIR="/etc/kabuti-autoscript/bandwidth"
 PID_DIR="$BW_DIR/pidtrack"
 BANNER_DIR="/etc/kabuti-autoscript/banners"
 STRIKES_CONF="/etc/kabuti-autoscript/strikes.conf"
 STRIKE_EVENTS_LOG="/etc/kabuti-autoscript/strike_events.log"
+DROPBEAR_MAP_FILE="/run/kabuti-dropbear-sessions.map"
 SCAN_INTERVAL=10
 CONN_LOCK_DURATION=60
 
@@ -794,6 +873,15 @@ write_banner_if_changed() {
     else
         rm -f "$tmp_file"
     fi
+}
+
+kill_user_sessions() {
+    local target_u="$1" kpid
+    killall -u "$target_u" -9 &>/dev/null
+    pkill -9 -u "$target_u" &>/dev/null
+    for kpid in ${session_pids[$target_u]:-}; do
+        [[ "$kpid" =~ ^[0-9]+$ ]] && kill -9 "$kpid" &>/dev/null
+    done
 }
 
 # Excess sessions are killed immediately every scan cycle. No account locking.
@@ -864,6 +952,67 @@ while true; do
             session_pids["$ssh_owner"]+="$ssh_pid "
         fi
     done < <(ps -C sshd,sshd-session -o pid=,user= 2>/dev/null)
+
+    # Method 1b: Dropbear child sessions (forked children run as root with PPid != 1)
+    unset db_active_starts db_cached_users db_cached_ips
+    declare -A db_active_starts=()
+    declare -A db_cached_users=()
+    declare -A db_cached_ips=()
+    need_db_log_scan=false
+    db_re="dropbear\\[([0-9]+)\\]:.*[Aa]uth succeeded for '([^']+)' from ([^[:space:]]+)"
+    while read -r db_pid db_ppid; do
+        [[ "$db_pid" =~ ^[0-9]+$ && "$db_ppid" =~ ^[0-9]+$ ]] || continue
+        (( db_ppid == 1 )) && continue
+        if [[ -r "/proc/$db_pid/stat" ]]; then
+            db_st=$(sed 's/^.*)//' "/proc/$db_pid/stat" 2>/dev/null | awk '{print $20}')
+            [[ -n "$db_st" ]] && db_active_starts["$db_pid"]="$db_st"
+        fi
+    done < <(ps -C dropbear -o pid=,ppid= 2>/dev/null)
+
+    if (( ${#db_active_starts[@]} > 0 )); then
+        if [[ -f "$DROPBEAR_MAP_FILE" ]]; then
+            while IFS=$'\t' read -r m_pid m_st m_user m_ip; do
+                if [[ -n "${db_active_starts[$m_pid]+x}" && "${db_active_starts[$m_pid]}" == "$m_st" && -n "$m_user" ]]; then
+                    db_cached_users["$m_pid"]="$m_user"
+                    db_cached_ips["$m_pid"]="$m_ip"
+                fi
+            done < "$DROPBEAR_MAP_FILE"
+        fi
+        for db_pid in "${!db_active_starts[@]}"; do
+            if [[ -z "${db_cached_users[$db_pid]+x}" ]]; then
+                need_db_log_scan=true
+                break
+            fi
+        done
+        if $need_db_log_scan; then
+            while IFS= read -r log_line; do
+                if [[ "$log_line" =~ $db_re ]]; then
+                    l_pid="${BASH_REMATCH[1]}"
+                    l_user="${BASH_REMATCH[2]}"
+                    l_addr="${BASH_REMATCH[3]}"
+                    if [[ -n "${db_active_starts[$l_pid]+x}" ]]; then
+                        l_ip="${l_addr%:*}"
+                        l_ip="${l_ip#::ffff:}"
+                        db_cached_users["$l_pid"]="$l_user"
+                        db_cached_ips["$l_pid"]="$l_ip"
+                    fi
+                fi
+            done < <(journalctl -u dropbear --no-pager -n 600 -o cat 2>/dev/null)
+            db_map_tmp="${DROPBEAR_MAP_FILE}.tmp.$$"
+            if : > "$db_map_tmp" 2>/dev/null; then
+                for db_pid in "${!db_cached_users[@]}"; do
+                    printf "%s\t%s\t%s\t%s\n" "$db_pid" "${db_active_starts[$db_pid]}" "${db_cached_users[$db_pid]}" "${db_cached_ips[$db_pid]:--}" >> "$db_map_tmp"
+                done
+                mv -f "$db_map_tmp" "$DROPBEAR_MAP_FILE" 2>/dev/null || rm -f "$db_map_tmp" 2>/dev/null
+            fi
+        fi
+        for db_pid in "${!db_cached_users[@]}"; do
+            db_u="${db_cached_users[$db_pid]}"
+            session_pids["$db_u"]+="$db_pid "
+        done
+    elif [[ -f "$DROPBEAR_MAP_FILE" ]]; then
+        rm -f "$DROPBEAR_MAP_FILE" 2>/dev/null
+    fi
 
     # Method 2: kernel loginuid (reliable even when sshd runs as root)
     for p in /proc/[0-9]*/loginuid; do
@@ -949,7 +1098,7 @@ while true; do
             if [[ "$expiry_ts" =~ ^[0-9]+$ ]] && (( expiry_ts > 0 && expiry_ts < current_ts )); then
                 if ! $user_locked; then
                     usermod -L "$user" &>/dev/null
-                    killall -u "$user" -9 &>/dev/null
+                    kill_user_sessions "$user"
                     locked_users["$user"]=1
                 fi
                 continue
@@ -1000,7 +1149,7 @@ while true; do
                     s_count=${#kept_strikes[@]}
                     if (( s_count >= STRIKE_BAN_THRESHOLD )); then
                         usermod -L "$user" &>/dev/null
-                        killall -u "$user" -9 &>/dev/null
+                        kill_user_sessions "$user"
                         touch "$BW_DIR/${user}.strike_banned"
                         rm -f "$BW_DIR/${user}.strike_until"
                         locked_users["$user"]=1
@@ -1008,7 +1157,7 @@ while true; do
                         log_strike_event "$user" "auto_lock" "$s_count" "$STRIKE_BAN_THRESHOLD" "perm_lock_multi_login"
                     elif (( s_count >= 2 )); then
                         usermod -L "$user" &>/dev/null
-                        killall -u "$user" -9 &>/dev/null
+                        kill_user_sessions "$user"
                         echo "$((current_ts + STRIKE_TEMP_LOCK_MIN * 60))" > "$BW_DIR/${user}.strike_until"
                         locked_users["$user"]=1
                         online_count=0
@@ -1151,8 +1300,7 @@ while true; do
                 touch "$BW_DIR/${user}.bw_locked"
                 if ! $user_locked; then
                     usermod -L "$user" &>/dev/null
-                    killall -u "$user" -9 &>/dev/null
-                    pkill -9 -u "$user" &>/dev/null
+                    kill_user_sessions "$user"
                     locked_users["$user"]=1
                     user_locked=true
                 fi
@@ -1174,8 +1322,7 @@ while true; do
                 touch "$BW_DIR/${user}.daily_locked"
                 if ! $user_locked; then
                     usermod -L "$user" &>/dev/null
-                    killall -u "$user" -9 &>/dev/null
-                    pkill -9 -u "$user" &>/dev/null
+                    kill_user_sessions "$user"
                     locked_users["$user"]=1
                     user_locked=true
                 fi
@@ -1245,7 +1392,7 @@ EOF
 }
 
 sync_runtime_components_if_needed() {
-    local limiter_marker="# Kabuti Autoscript limiter version 2026-12-24.3"
+    local limiter_marker="# Kabuti Autoscript limiter version 2026-12-24.4"
     cleanup_legacy_bandwidth_runtime
     setup_trial_cleanup_script >/dev/null 2>&1
     ensure_sshd_high_concurrency_tuning >/dev/null 2>&1
@@ -1307,7 +1454,12 @@ if [[ "$field6" != "trial" && "$field7" != "trial" ]]; then
     exit 0
 fi
 
-# Kill active sessions
+# Kill active sessions (OpenSSH & Dropbear)
+if [[ -f /run/kabuti-dropbear-sessions.map ]]; then
+    while IFS=$'\t' read -r db_pid _ db_u _; do
+        [[ "$db_u" == "$username" && "$db_pid" =~ ^[0-9]+$ ]] && kill -9 "$db_pid" &>/dev/null
+    done < /run/kabuti-dropbear-sessions.map
+fi
 killall -u "$username" -9 &>/dev/null
 pkill -9 -u "$username" &>/dev/null
 sleep 1
@@ -2048,6 +2200,7 @@ lock_user() {
         if [ $? -eq 0 ]; then
             touch "$BANDWIDTH_DIR/${u}.admin_locked" 2>/dev/null || true
             _record_sync_event "upsert" "$u"
+            _kill_dropbear_user_sessions "$u"
             killall -u "$u" -9 &>/dev/null
             echo -e " ✅ ${C_YELLOW}$u${C_RESET} locked and active sessions killed."
         else
@@ -3830,6 +3983,319 @@ uninstall_kabuti_proxy() {
     echo -e "${C_GREEN}✅ Kabuti Proxy has been uninstalled successfully.${C_RESET}"
 }
 
+# --- Dropbear SSH Engine Logic ---
+ensure_dropbear_shells() {
+    local sh_path
+    [[ -f /etc/shells ]] || touch /etc/shells
+    for sh_path in /usr/sbin/nologin /sbin/nologin /bin/false /usr/bin/false; do
+        if ! grep -Fxq "$sh_path" /etc/shells 2>/dev/null; then
+            echo "$sh_path" >> /etc/shells
+        fi
+    done
+}
+
+_get_kabutiproxy_default_backend() {
+    local DEFAULT_PORT="22"
+    if [[ -f "$KABUTIPROXY_CONFIG_FILE" ]]; then
+        # shellcheck disable=SC1090
+        source "$KABUTIPROXY_CONFIG_FILE"
+    fi
+    echo "${DEFAULT_PORT:-22}"
+}
+
+_set_kabutiproxy_default_backend() {
+    local target_backend="$1"
+    [[ "$target_backend" =~ ^[0-9]+$ ]] || return 1
+    [[ -f "$KABUTIPROXY_SERVICE_FILE" && -f "$KABUTIPROXY_BINARY" ]] || return 0
+
+    local PORTS="8080" BIND_HOST="::" DEFAULT_PORT="22" ALLOWED_PORTS="" IDLE_TIMEOUT="30m" MAX_CONNS="4096" SIMPLE_101="false" INSTALLED_VERSION="v1.3.0"
+    if [[ -f "$KABUTIPROXY_CONFIG_FILE" ]]; then
+        # shellcheck disable=SC1090
+        source "$KABUTIPROXY_CONFIG_FILE"
+    fi
+    DEFAULT_PORT="$target_backend"
+
+    local extra_args="--host ${BIND_HOST:-::} --default-port $DEFAULT_PORT --idle-timeout ${IDLE_TIMEOUT:-30m} --max-conns ${MAX_CONNS:-4096}"
+    [[ -n "${ALLOWED_PORTS:-}" ]] && extra_args="$extra_args --allowed-ports $ALLOWED_PORTS"
+    [[ "${SIMPLE_101:-false}" == "true" ]] && extra_args="$extra_args --simple-101"
+
+    cat > "$KABUTIPROXY_SERVICE_FILE" <<EOF
+[Unit]
+Description=Kabuti Proxy (${INSTALLED_VERSION:-v1.3.0})
+After=network.target
+
+[Service]
+User=root
+Type=simple
+ExecStart=$KABUTIPROXY_BINARY $extra_args -p ${PORTS:-8080}
+Restart=always
+RestartSec=2s
+TimeoutStopSec=5s
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat > "$KABUTIPROXY_CONFIG_FILE" <<EOF
+PORTS="${PORTS:-8080}"
+BIND_HOST="${BIND_HOST:-::}"
+DEFAULT_PORT="$DEFAULT_PORT"
+ALLOWED_PORTS="${ALLOWED_PORTS:-}"
+IDLE_TIMEOUT="${IDLE_TIMEOUT:-30m}"
+MAX_CONNS="${MAX_CONNS:-4096}"
+SIMPLE_101="${SIMPLE_101:-false}"
+INSTALLED_VERSION="${INSTALLED_VERSION:-v1.3.0}"
+EOF
+
+    systemctl daemon-reload
+    systemctl restart kabutiproxy --no-block &>/dev/null || true
+    return 0
+}
+
+install_dropbear() {
+    clear; show_banner
+    echo -e "${C_BOLD}${C_PURPLE}--- ⚡ Installing / Configuring Dropbear SSH Engine ---${C_RESET}"
+    echo -e "${C_DIM}OpenSSH stays on Port 22 for admin/SFTP; Dropbear handles fast VPN/WebSocket handshakes.${C_RESET}\n"
+
+    local default_ports="109,143"
+    if [[ -f "$DROPBEAR_CONFIG_FILE" ]]; then
+        local DROPBEAR_PORTS=""
+        # shellcheck disable=SC1090
+        source "$DROPBEAR_CONFIG_FILE"
+        [[ -n "$DROPBEAR_PORTS" ]] && default_ports="$DROPBEAR_PORTS"
+    fi
+
+    local raw_ports
+    read -r -p "👉 Enter Dropbear listening port(s) (comma-separated, NOT 22) [${default_ports}]: " raw_ports
+    raw_ports="${raw_ports:-$default_ports}"
+
+    local -a db_ports=()
+    local tok
+    for tok in $(echo "$raw_ports" | tr ',' ' '); do
+        if ! [[ "$tok" =~ ^[0-9]+$ ]] || (( tok < 1 || tok > 65535 )); then
+            echo -e "${C_RED}❌ Invalid port '$tok' (must be 1-65535).${C_RESET}"
+            return 1
+        fi
+        if (( tok == 22 )); then
+            echo -e "${C_RED}❌ Port 22 is reserved for OpenSSH so you never lose root/SFTP access.${C_RESET}"
+            return 1
+        fi
+        db_ports+=("$tok")
+    done
+    if (( ${#db_ports[@]} == 0 )); then
+        echo -e "${C_RED}❌ At least one port is required.${C_RESET}"
+        return 1
+    fi
+
+    systemctl stop dropbear &>/dev/null || true
+    check_and_free_ports "${db_ports[@]}" || return 1
+    for tok in "${db_ports[@]}"; do
+        check_and_open_firewall_port "$tok" tcp || return 1
+    done
+
+    # Pre-seed /etc/default/dropbear so Debian/Ubuntu package postinst never attempts port 22
+    mkdir -p /etc/default /etc/dropbear
+    if [[ ! -f /etc/default/dropbear ]]; then
+        echo "NO_START=1" > /etc/default/dropbear
+    else
+        sed -i 's/^NO_START=.*/NO_START=1/' /etc/default/dropbear 2>/dev/null || true
+    fi
+
+    if ! command -v dropbear &>/dev/null; then
+        echo -e "\n${C_BLUE}📦 Installing Dropbear package...${C_RESET}"
+        if ! ff_pkg_install dropbear-bin 2>/dev/null && ! ff_pkg_install dropbear; then
+            echo -e "${C_RED}❌ Failed to install Dropbear package.${C_RESET}"
+            return 1
+        fi
+        systemctl stop dropbear &>/dev/null || true
+    fi
+
+    local dropbear_bin
+    dropbear_bin=$(command -v dropbear || echo "/usr/sbin/dropbear")
+    if [[ ! -x "$dropbear_bin" ]]; then
+        echo -e "${C_RED}❌ Dropbear binary not found at $dropbear_bin.${C_RESET}"
+        return 1
+    fi
+
+    if command -v dropbearkey &>/dev/null; then
+        [[ -f /etc/dropbear/dropbear_rsa_host_key ]] || dropbearkey -t rsa -f /etc/dropbear/dropbear_rsa_host_key &>/dev/null || true
+        [[ -f /etc/dropbear/dropbear_ed25519_host_key ]] || dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key &>/dev/null || true
+    fi
+
+    ensure_dropbear_shells
+    touch "$SSH_BANNER_FILE" 2>/dev/null || true
+    chmod 644 "$SSH_BANNER_FILE" 2>/dev/null || true
+
+    local port_args=""
+    local joined_ports=""
+    for tok in "${db_ports[@]}"; do
+        port_args+=" -p ${tok}"
+        [[ -n "$joined_ports" ]] && joined_ports+=","
+        joined_ports+="$tok"
+    done
+
+    cat > "$DROPBEAR_SERVICE_FILE" <<EOF
+[Unit]
+Description=Kabuti Autoscript Dropbear SSH Engine
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=${dropbear_bin} -F -E -w -g -R -K 60 -W 65536 -b ${SSH_BANNER_FILE}${port_args}
+Restart=always
+RestartSec=2s
+TimeoutStopSec=5s
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    mkdir -p "$DB_DIR"
+    cat > "$DROPBEAR_CONFIG_FILE" <<EOF
+DROPBEAR_PORTS="${joined_ports}"
+EOF
+
+    systemctl daemon-reload
+    systemctl enable dropbear.service &>/dev/null || true
+    systemctl restart dropbear.service
+    sleep 1
+
+    if ! systemctl is-active --quiet dropbear; then
+        echo -e "\n${C_RED}❌ Dropbear failed to start. Diagnostics:${C_RESET}"
+        journalctl -u dropbear -n 15 --no-pager
+        return 1
+    fi
+
+    echo -e "\n${C_GREEN}✅ Dropbear SSH Engine is active on port(s): ${C_YELLOW}${joined_ports}${C_RESET}"
+
+    local first_db_port="${db_ports[0]}"
+    if [[ -f "$KABUTIPROXY_SERVICE_FILE" ]]; then
+        local route_ans=""
+        read -r -p "👉 Point Kabuti Proxy (WebSocket / CloudFront) to Dropbear port ${first_db_port}? (Recommended) [Y/n]: " route_ans
+        if [[ -z "$route_ans" || "$route_ans" =~ ^[Yy]$ ]]; then
+            _set_kabutiproxy_default_backend "$first_db_port"
+            echo -e "${C_GREEN}✅ Kabuti Proxy now forwards WebSocket/CloudFront traffic to Dropbear (127.0.0.1:${first_db_port})!${C_RESET}"
+        fi
+    else
+        echo -e "${C_DIM}Tip: Install Kabuti Proxy (Protocol Manager → [9]) to use Dropbear over WebSocket/CloudFront.${C_RESET}"
+    fi
+}
+
+uninstall_dropbear() {
+    if [[ "$UNINSTALL_MODE" != "silent" ]]; then
+        echo -e "\n${C_BOLD}${C_PURPLE}--- 🗑️ Uninstalling Dropbear SSH Engine ---${C_RESET}"
+    fi
+    if [[ ! -f "$DROPBEAR_SERVICE_FILE" && ! -f "$DROPBEAR_CONFIG_FILE" ]]; then
+        if [[ "$UNINSTALL_MODE" != "silent" ]]; then
+            echo -e "${C_YELLOW}ℹ️ Dropbear is not configured by Kabuti Autoscript, skipping.${C_RESET}"
+        fi
+        return 0
+    fi
+
+    local prev_ports=""
+    if [[ -f "$DROPBEAR_CONFIG_FILE" ]]; then
+        local DROPBEAR_PORTS=""
+        # shellcheck disable=SC1090
+        source "$DROPBEAR_CONFIG_FILE"
+        prev_ports="$DROPBEAR_PORTS"
+    fi
+
+    systemctl stop dropbear.service &>/dev/null || true
+    systemctl disable dropbear.service &>/dev/null || true
+    rm -f "$DROPBEAR_SERVICE_FILE" "$DROPBEAR_CONFIG_FILE" "$DROPBEAR_SESSION_MAP"
+    systemctl daemon-reload
+
+    # If Kabuti Proxy was pointing to one of Dropbear's ports, safely revert it to OpenSSH (port 22)
+    if [[ -f "$KABUTIPROXY_SERVICE_FILE" && -n "$prev_ports" ]]; then
+        local cur_bp p_chk
+        cur_bp=$(_get_kabutiproxy_default_backend)
+        for p_chk in $(echo "$prev_ports" | tr ',' ' '); do
+            if [[ "$cur_bp" == "$p_chk" ]]; then
+                _set_kabutiproxy_default_backend "22"
+                if [[ "$UNINSTALL_MODE" != "silent" ]]; then
+                    echo -e "${C_CYAN}🔄 Switched Kabuti Proxy backend back to OpenSSH (127.0.0.1:22).${C_RESET}"
+                fi
+                break
+            fi
+        done
+    fi
+
+    if [[ "$UNINSTALL_MODE" != "silent" ]]; then
+        echo -e "${C_GREEN}✅ Dropbear SSH Engine uninstalled cleanly.${C_RESET}"
+    fi
+}
+
+dropbear_menu() {
+    while true; do
+        clear; show_banner
+        echo -e "${C_BOLD}${C_PURPLE}--- ⚡ Dropbear SSH Engine (Ultra-Fast WS / CloudFront) ---${C_RESET}\n"
+        local DROPBEAR_PORTS="109,143"
+        [[ -f "$DROPBEAR_CONFIG_FILE" ]] && source "$DROPBEAR_CONFIG_FILE"
+        local first_db_p
+        first_db_p=$(echo "$DROPBEAR_PORTS" | tr ',' ' ' | awk '{print $1}')
+        [[ -z "$first_db_p" ]] && first_db_p="109"
+
+        if systemctl is-active --quiet dropbear 2>/dev/null && [[ -f "$DROPBEAR_CONFIG_FILE" ]]; then
+            echo -e "  Dropbear Status:      ${C_GREEN}🟢 Running (Ports: ${DROPBEAR_PORTS})${C_RESET}"
+        elif [[ -f "$DROPBEAR_CONFIG_FILE" ]]; then
+            echo -e "  Dropbear Status:      ${C_RED}🔴 Stopped (Ports: ${DROPBEAR_PORTS})${C_RESET}"
+        else
+            echo -e "  Dropbear Status:      ${C_YELLOW}⚪ Not Installed${C_RESET}"
+        fi
+
+        if [[ -f "$KABUTIPROXY_SERVICE_FILE" ]]; then
+            local cur_bp
+            cur_bp=$(_get_kabutiproxy_default_backend)
+            if [[ "$cur_bp" == "22" ]]; then
+                echo -e "  Kabuti Proxy Backend: ${C_CYAN}🔐 OpenSSH (127.0.0.1:22)${C_RESET}\n"
+            else
+                echo -e "  Kabuti Proxy Backend: ${C_GREEN}⚡ Dropbear (127.0.0.1:${cur_bp})${C_RESET}\n"
+            fi
+        else
+            echo -e "  Kabuti Proxy Backend: ${C_GRAY}Not installed${C_RESET}\n"
+        fi
+
+        printf "  ${C_GREEN}[ 1]${C_RESET} Install / Change Dropbear Ports\n"
+        printf "  ${C_CYAN}[ 2]${C_RESET} Switch Kabuti Proxy Backend (Dropbear :${first_db_p} ↔ OpenSSH :22)\n"
+        printf "  ${C_GREEN}[ 3]${C_RESET} Restart Dropbear Service\n"
+        printf "  ${C_RED}[ 4]${C_RESET} Uninstall Dropbear\n"
+        printf "  ${C_WARN}[ 0]${C_RESET} Return\n\n"
+        local db_choice
+        read -r -p "👉 Choice: " db_choice
+        case "$db_choice" in
+            1) install_dropbear; press_enter ;;
+            2)
+                if [[ ! -f "$KABUTIPROXY_SERVICE_FILE" ]]; then
+                    echo -e "${C_YELLOW}ℹ️ Install Kabuti Proxy first (Protocol Manager → [9]).${C_RESET}"
+                elif [[ ! -f "$DROPBEAR_CONFIG_FILE" ]] || ! systemctl is-active --quiet dropbear; then
+                    echo -e "${C_YELLOW}ℹ️ Install & start Dropbear ([1]) first before routing proxy traffic to it.${C_RESET}"
+                else
+                    local cur_bp
+                    cur_bp=$(_get_kabutiproxy_default_backend)
+                    if [[ "$cur_bp" == "22" ]]; then
+                        _set_kabutiproxy_default_backend "$first_db_p"
+                        echo -e "${C_GREEN}✅ Switched Kabuti Proxy backend → Dropbear (127.0.0.1:${first_db_p}).${C_RESET}"
+                    else
+                        _set_kabutiproxy_default_backend "22"
+                        echo -e "${C_GREEN}✅ Switched Kabuti Proxy backend → OpenSSH (127.0.0.1:22).${C_RESET}"
+                    fi
+                fi
+                press_enter
+                ;;
+            3)
+                ensure_dropbear_shells
+                systemctl restart dropbear &>/dev/null && echo -e "${C_GREEN}✅ Dropbear restarted.${C_RESET}" || echo -e "${C_RED}❌ Failed to restart Dropbear.${C_RESET}"
+                press_enter
+                ;;
+            4) uninstall_dropbear; press_enter ;;
+            0) return ;;
+            *) invalid_option ;;
+        esac
+    done
+}
+
 # --- ZiVPN Installation Logic ---
 install_zivpn() {
     clear; show_banner
@@ -4407,6 +4873,17 @@ refresh_ssh_session_cache() {
         fi
     done < <(ps -C sshd,sshd-session -o pid=,user= 2>/dev/null)
 
+    # Method 1b: Dropbear active sessions from /run/kabuti-dropbear-sessions.map
+    _sync_dropbear_session_map
+    if [[ -f "$DROPBEAR_SESSION_MAP" ]]; then
+        local m_pid m_st m_user m_ip
+        while IFS=$'\t' read -r m_pid m_st m_user m_ip; do
+            if [[ "$m_pid" =~ ^[0-9]+$ && -n "${managed_user_lookup[$m_user]+x}" ]]; then
+                session_pids["$m_user"]+="$m_pid "
+            fi
+        done < "$DROPBEAR_SESSION_MAP"
+    fi
+
     # Method 2: kernel loginuid with comm/PPid validation (more robust — matches limiter logic)
     local p pid_dir pid_num comm ppid_val session_user
     for p in /proc/[0-9]*/loginuid; do
@@ -4592,6 +5069,19 @@ protocol_menu() {
         fi
 
         local nginx_status; if systemctl is-active --quiet nginx; then nginx_status="${C_STATUS_A}(Active)${C_RESET}"; else nginx_status="${C_STATUS_I}(Inactive)${C_RESET}"; fi
+        local dropbear_status="${C_STATUS_I}(Inactive)${C_RESET}"
+        if [[ -f "$DROPBEAR_CONFIG_FILE" ]] && systemctl is-active --quiet dropbear 2>/dev/null; then
+            local DROPBEAR_PORTS="109,143"
+            # shellcheck disable=SC1090
+            source "$DROPBEAR_CONFIG_FILE"
+            local kp_bp
+            kp_bp=$(_get_kabutiproxy_default_backend)
+            if [[ "$kp_bp" != "22" ]]; then
+                dropbear_status="${C_STATUS_A}(Active :${DROPBEAR_PORTS} ★ Proxy)${C_RESET}"
+            else
+                dropbear_status="${C_STATUS_A}(Active :${DROPBEAR_PORTS})${C_RESET}"
+            fi
+        fi
         local xui_status; if command -v x-ui &> /dev/null; then xui_status="${C_STATUS_A}(Installed)${C_RESET}"; else xui_status="${C_STATUS_I}(Not Installed)${C_RESET}"; fi  # 3X-UI uses same 'x-ui' binary name
         
         echo -e "\n   ${C_TITLE}══════════════[ ${C_BOLD}🔌 PROTOCOL & PANEL MANAGEMENT ${C_RESET}${C_TITLE}]══════════════${C_RESET}"
@@ -4611,6 +5101,8 @@ protocol_menu() {
         printf "     ${C_CHOICE}[15]${C_RESET} %-45s\n" "🗑️ Uninstall ZiVPN"
         printf "     ${C_CHOICE}[16]${C_RESET} %-45s\n" "🧩 Caddy / Existing Nginx Generator (3X-UI)"
         printf "     ${C_CHOICE}[17]${C_RESET} %-45s\n" "⚙️ Configure Kabuti Proxy & /healthz"
+        printf "     ${C_CHOICE}[18]${C_RESET} %-45s %s\n" "⚡ Install/Manage Dropbear SSH (Fast WS)" "$dropbear_status"
+        printf "     ${C_CHOICE}[19]${C_RESET} %-45s\n" "🗑️ Uninstall Dropbear SSH"
         
         echo -e "     ${C_ACCENT}--- 💻 MANAGEMENT PANELS ---${C_RESET}"
         printf "     ${C_CHOICE}[12]${C_RESET} %-45s %s\n" "💻 Install X-UI / 3X-UI Panel" "$xui_status"
@@ -4634,6 +5126,8 @@ protocol_menu() {
             14) install_zivpn; press_enter ;; 15) uninstall_zivpn; press_enter ;;
             16) reverse_proxy_integration_menu; press_enter ;;
             17) manage_kabuti_proxy; press_enter ;;
+            18) dropbear_menu ;;
+            19) uninstall_dropbear; press_enter ;;
             0) return ;;
             *) invalid_option ;;
         esac
@@ -5032,7 +5526,7 @@ web_panel_menu() {
 
 purge_optional_packages() {
     echo -e "\n${C_BLUE}[*] Removing installed VPN & helper packages...${C_RESET}"
-    local pkgs=("haproxy" "nginx" "nginx-common" "fail2ban" "vnstat" "at" "jq" "certbot" "python3-certbot-nginx")
+    local pkgs=("haproxy" "nginx" "nginx-common" "dropbear" "dropbear-bin" "fail2ban" "vnstat" "at" "jq" "certbot" "python3-certbot-nginx")
     local installed_pkgs=()
     local pkg
     for pkg in "${pkgs[@]}"; do
@@ -5162,6 +5656,7 @@ uninstall_script() {
     uninstall_badvpn
     uninstall_udp_custom
     uninstall_ssl_tunnel
+    uninstall_dropbear
     uninstall_kabuti_proxy
     uninstall_zivpn
     uninstall_web_panel
@@ -5497,19 +5992,31 @@ generate_client_config() {
     echo -e "${C_YELLOW}========================================${C_RESET}"
     
     # 1. SSH Direct
-    echo -e "\n🔹 ${C_BOLD}SSH Direct${C_RESET}:"
+    echo -e "\n🔹 ${C_BOLD}SSH Direct (OpenSSH)${C_RESET}:"
     echo -e "   • Host: $host_domain"
     echo -e "   • Port: 22"
     echo -e "   • payload: (Standard SSH)"
 
+    # 1a. Dropbear Direct
+    if [[ -f "$DROPBEAR_CONFIG_FILE" ]] && systemctl is-active --quiet dropbear 2>/dev/null; then
+        local DROPBEAR_PORTS="109,143"
+        # shellcheck disable=SC1090
+        source "$DROPBEAR_CONFIG_FILE"
+        echo -e "\n🔹 ${C_BOLD}Dropbear SSH Direct (Fast Handshake)${C_RESET}:"
+        echo -e "   • Host: $host_domain"
+        echo -e "   • Port(s): $DROPBEAR_PORTS"
+    fi
+
     # 1b. Kabuti Proxy
     if systemctl is-active --quiet kabutiproxy; then
-        local kp_ports="8080"
+        local kp_ports="8080" DEFAULT_PORT="22"
         [ -f "$KABUTIPROXY_CONFIG_FILE" ] && source "$KABUTIPROXY_CONFIG_FILE" && kp_ports="${PORTS:-8080}"
-        echo -e "\n🔹 ${C_BOLD}Kabuti Proxy (WS / HTTP Injector / Dark Tunnel)${C_RESET}:"
+        local kp_engine="OpenSSH :22"
+        [[ "${DEFAULT_PORT:-22}" != "22" ]] && kp_engine="Dropbear :${DEFAULT_PORT}"
+        echo -e "\n🔹 ${C_BOLD}Kabuti Proxy (WS / CloudFront / HTTP Injector / HTTP Custom)${C_RESET}:"
         echo -e "   • Host: $host_domain"
-        echo -e "   • Port(s): $kp_ports"
-        echo -e "   • Payload: GET / HTTP/1.1[crlf]Host: ${host_domain}[crlf]Upgrade: websocket[crlf]x-kabuti-backend-port: 22[crlf][crlf]"
+        echo -e "   • Port(s): $kp_ports (Backend → ${kp_engine})"
+        echo -e "   • Payload: GET / HTTP/1.1[crlf]Host: ${host_domain}[crlf]Connection: Upgrade[crlf]Upgrade: websocket[crlf][crlf]"
     fi
 
     # 2. HAProxy edge stack
@@ -6121,6 +6628,7 @@ live_sessions_menu() {
         echo -e "${C_YELLOW}ℹ️ No managed users in $DB_FILE.${C_RESET}"
         return
     fi
+    _sync_dropbear_session_map
     local sessions_out
     sessions_out=$(python3 - <<'PYEOF'
 import os, re, subprocess
@@ -6142,6 +6650,7 @@ for line in w.stdout.splitlines():
             who_map[pid] = (parts[1], f"{parts[2]} {parts[3]}", m.group(1) if m else "")
 p = subprocess.run(["ps", "-C", "sshd,sshd-session", "-o", "pid=,user=,args="], capture_output=True, text=True)
 found = 0
+seen_pids = set()
 for line in p.stdout.splitlines():
     parts = line.strip().split(None, 2)
     if len(parts) < 2 or not parts[0].isdigit():
@@ -6150,9 +6659,22 @@ for line in p.stdout.splitlines():
     args = parts[2] if len(parts) > 2 else ""
     if u not in managed or "[priv]" in args:
         continue
+    seen_pids.add(pid)
     tty, started, ip = who_map.get(pid, ("tunnel", "-", "-"))
     print(f"{pid:8d} | {u:<18s} | {tty:<8s} | {ip:<20s} | {started}")
     found += 1
+db_map = "/run/kabuti-dropbear-sessions.map"
+if os.path.exists(db_map):
+    with open(db_map) as mf:
+        for raw in mf:
+            cols = raw.rstrip("\n").split("\t")
+            if len(cols) >= 3 and cols[0].isdigit():
+                pid = int(cols[0])
+                u = cols[2]
+                ip = cols[3] if len(cols) > 3 else "-"
+                if u in managed and pid not in seen_pids and os.path.exists(f"/proc/{pid}"):
+                    print(f"{pid:8d} | {u:<18s} | {'dropbear':<8s} | {ip:<20s} | -")
+                    found += 1
 if not found:
     print("NONE")
 PYEOF
@@ -6174,6 +6696,7 @@ PYEOF
             echo -e "${C_RED}❌ Could not kill PID $target.${C_RESET}"
         fi
     elif db_has_user "$target"; then
+        _kill_dropbear_user_sessions "$target"
         pkill -9 -u "$target" 2>/dev/null || true
         echo -e "${C_GREEN}✅ Kicked all sessions for '$target' (account remains unlocked).${C_RESET}"
     else

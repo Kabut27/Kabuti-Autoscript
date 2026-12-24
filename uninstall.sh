@@ -26,11 +26,13 @@ if [[ "$confirm" != "yes" ]]; then
     exit 0
 fi
 
-for svc in kabuti-autoscript-limiter kabuti-autoscript-bandwidth kabuti-autoscript-bot kabuti-autoscript-panel kabutiproxy badvpn udp-custom udpgw dnstt zivpn; do
+for svc in kabuti-autoscript-limiter kabuti-autoscript-bandwidth kabuti-autoscript-bot kabuti-autoscript-panel kabutiproxy dropbear badvpn udp-custom udpgw dnstt zivpn; do
     systemctl stop "$svc" &>/dev/null || true
     systemctl disable "$svc" &>/dev/null || true
     rm -f "/etc/systemd/system/${svc}.service"
 done
+
+rm -f /run/kabuti-dropbear-sessions.map
 
 rm -f /usr/local/bin/kabuti-autoscript-limiter.sh \
       /usr/local/bin/kabuti-autoscript-bandwidth.sh \
@@ -63,15 +65,15 @@ fi
 sysctl --system >/dev/null 2>&1 || true
 systemctl daemon-reload
 
-read -r -p "Also purge optional packages (haproxy, nginx, fail2ban, vnstat, at, jq, certbot)? (y/n) [n]: " purge_ans </dev/tty || purge_ans="n"
+read -r -p "Also purge optional packages (haproxy, nginx, dropbear, fail2ban, vnstat, at, jq, certbot)? (y/n) [n]: " purge_ans </dev/tty || purge_ans="n"
 if [[ "$purge_ans" == "y" || "$purge_ans" == "Y" ]]; then
     if command -v apt-get &>/dev/null; then
-        apt-get purge -y haproxy nginx nginx-common fail2ban vnstat at jq certbot python3-certbot-nginx || true
+        apt-get purge -y haproxy nginx nginx-common dropbear dropbear-bin fail2ban vnstat at jq certbot python3-certbot-nginx || true
         apt-get autoremove -y || true
     elif command -v dnf &>/dev/null; then
-        dnf remove -y haproxy nginx fail2ban vnstat at jq certbot python3-certbot-nginx || true
+        dnf remove -y haproxy nginx dropbear fail2ban vnstat at jq certbot python3-certbot-nginx || true
     elif command -v yum &>/dev/null; then
-        yum remove -y haproxy nginx fail2ban vnstat at jq certbot python3-certbot-nginx || true
+        yum remove -y haproxy nginx dropbear fail2ban vnstat at jq certbot python3-certbot-nginx || true
     fi
 fi
 

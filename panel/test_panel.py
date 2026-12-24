@@ -143,6 +143,8 @@ class PanelAPITests(unittest.TestCase):
         P.SESSION_FILE = os.path.join(base, "sessions.json")
         P.AUDIT_LOG = os.path.join(base, "audit.log")
         P.NODES_FILE = os.path.join(base, "nodes.json")
+        P.DROPBEAR_CONF = os.path.join(base, "dropbear.conf")
+        P.DROPBEAR_MAP_FILE = os.path.join(base, "dropbear-sessions.map")
         P.SYNC_STATE_FILE = os.path.join(base, "sync_state.json")
         P.SYNC_EVENTS_LOG = os.path.join(base, "sync_events.log")
         P.STRIKES_CONF = os.path.join(base, "strikes.conf")
@@ -347,6 +349,35 @@ class PanelAPITests(unittest.TestCase):
         self.assertEqual(len(sessions), 1)
         self.assertEqual(sessions[0]["pid"], 1002)
         self.assertEqual(sessions[0]["username"], "alice")
+
+    def test_dropbear_sessions_counted_listed_and_kicked(self):
+        killed_pids = []
+
+        def fake_db_cmds(cmd_args, ignore_errors=False, input_data=None):
+            if isinstance(cmd_args, list) and cmd_args:
+                if cmd_args[0] == "ps" and "dropbear" in cmd_args:
+                    return 0, "  500     1\n 5501   500\n", ""
+                if cmd_args[0] == "journalctl":
+                    return 0, "dropbear[5501]: Password auth succeeded for 'alice' from ::ffff:203.0.113.9:51422\n", ""
+                if cmd_args[0] == "kill" and "-9" in cmd_args:
+                    killed_pids.append(cmd_args[-1])
+                    return 0, "", ""
+            return 0, "", ""
+
+        with mock.patch.object(P, "run_cmd", side_effect=fake_db_cmds), mock.patch.object(
+            P, "_read_proc_starttime", side_effect=lambda pid: "998877" if pid == 5501 else None
+        ):
+            self.assertEqual(P.get_online_sessions("alice"), 1)
+            detailed = P.get_detailed_sessions()
+            self.assertEqual(len(detailed), 1)
+            self.assertEqual(detailed[0]["pid"], 5501)
+            self.assertEqual(detailed[0]["username"], "alice")
+            self.assertEqual(detailed[0]["tty"], "dropbear")
+            self.assertEqual(detailed[0]["client_ip"], "203.0.113.9")
+
+            st, res, _ = self.req("POST", "/api/users/alice/kick", {})
+            self.assertEqual(st, 200, res)
+            self.assertIn("5501", killed_pids)
 
     def test_multi_node_status_and_path_traversal_guard(self):
         st, added, _ = self.req(

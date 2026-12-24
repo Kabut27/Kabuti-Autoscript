@@ -34,6 +34,9 @@ PANEL_CONF = "/etc/kabuti-autoscript/panel.conf"
 PANEL_HTML = "/etc/kabuti-autoscript/panel/index.html"
 AUDIT_LOG = "/etc/kabuti-autoscript/audit.log"
 PROXY_CONF = "/etc/kabuti-autoscript/kabutiproxy_config.conf"
+DROPBEAR_CONF = "/etc/kabuti-autoscript/dropbear.conf"
+DROPBEAR_MAP_FILE = "/run/kabuti-dropbear-sessions.map"
+DROPBEAR_AUTH_RE = re.compile(r"dropbear\[(\d+)\]:\s+\S+\s+auth succeeded for '([^']+)' from (\S+)", re.IGNORECASE)
 NODES_FILE = "/etc/kabuti-autoscript/nodes.json"
 SYNC_STATE_FILE = "/etc/kabuti-autoscript/sync_state.json"
 SYNC_EVENTS_LOG = "/etc/kabuti-autoscript/sync_events.log"
@@ -191,6 +194,7 @@ db_lock = threading.Lock()
 
 PROTOCOLS = [
     {"name": "OpenSSH", "service": "sshd", "service_alt": "ssh", "check_file": None, "port": "22"},
+    {"name": "Dropbear SSH", "service": "dropbear", "check_file": "/etc/kabuti-autoscript/dropbear.conf", "port": "109/143"},
     {"name": "BadVPN (UDPGW)", "service": "badvpn", "check_file": "/etc/systemd/system/badvpn.service", "port": "7300"},
     {"name": "UDP Custom", "service": "udp-custom", "check_file": "/etc/systemd/system/udp-custom.service", "port": "36712"},
     {"name": "HAProxy Edge", "service": "haproxy", "check_file": "/etc/haproxy/haproxy.cfg", "port": "80/443"},
@@ -284,8 +288,9 @@ def _write_db_lines_atomic(lines):
     os.replace(tmp, DB_FILE)
 
 def force_delete_system_user(username):
-    """Kill all processes and force-delete a Linux system user."""
+    """Kill all processes (OpenSSH & Dropbear) and force-delete a Linux system user."""
     import time as _time
+    kill_dropbear_sessions_for_user(username)
     # Kill all processes owned by this user
     run_cmd(["pkill", "-9", "-u", username], ignore_errors=True)
     run_cmd(["killall", "-u", username, "-9"], ignore_errors=True)
@@ -401,41 +406,106 @@ def calculate_credit_cost(days):
     """Calculate credit cost: 1 credit per 30 days, rounded up."""
     return math.ceil(days / 30)
 
-# --- ONLINE SESSIONS ---
+# --- ONLINE SESSIONS (OpenSSH + Dropbear) ---
+def _read_proc_starttime(pid_int):
+    try:
+        with open(f"/proc/{pid_int}/stat", "r", encoding="utf-8") as f:
+            after_comm = f.read().rsplit(")", 1)[1].split()
+            return after_comm[19] if len(after_comm) >= 20 else "0"
+    except Exception:
+        return None
+
+def get_dropbear_sessions(allowed_usernames=None):
+    """Return active Dropbear child sessions: [{pid, username, client_ip}]."""
+    code, out, _ = run_cmd(["ps", "-C", "dropbear", "-o", "pid=,ppid="], ignore_errors=True)
+    if code != 0 or not out:
+        return []
+
+    active_starts = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        pid_int, ppid_int = int(parts[0]), int(parts[1])
+        if ppid_int == 1:
+            continue
+        st = _read_proc_starttime(pid_int)
+        if st is not None:
+            active_starts[pid_int] = st
+
+    if not active_starts:
+        _safe_remove(DROPBEAR_MAP_FILE)
+        return []
+
+    cached = {}
+    if os.path.exists(DROPBEAR_MAP_FILE):
+        try:
+            with open(DROPBEAR_MAP_FILE, "r", encoding="utf-8") as f:
+                for raw in f:
+                    cols = raw.rstrip("\n").split("\t")
+                    if len(cols) >= 3 and cols[0].isdigit():
+                        mpid = int(cols[0])
+                        mst = cols[1]
+                        muser = cols[2]
+                        mip = cols[3] if len(cols) > 3 else ""
+                        if active_starts.get(mpid) == mst and muser:
+                            cached[mpid] = (muser, mip)
+        except Exception:
+            pass
+
+    if any(p not in cached for p in active_starts):
+        jc, jout, _ = run_cmd(["journalctl", "-u", "dropbear", "--no-pager", "-n", "600", "-o", "cat"], ignore_errors=True)
+        if jc == 0 and jout:
+            for jline in jout.splitlines():
+                m = DROPBEAR_AUTH_RE.search(jline)
+                if not m:
+                    continue
+                lpid = int(m.group(1))
+                if lpid in active_starts:
+                    luser = m.group(2)
+                    laddr = m.group(3)
+                    lip = laddr.rsplit(":", 1)[0] if ":" in laddr else laddr
+                    if lip.startswith("::ffff:"):
+                        lip = lip[7:]
+                    cached[lpid] = (luser, lip)
+        try:
+            tmp_map = f"{DROPBEAR_MAP_FILE}.tmp.{os.getpid()}"
+            with open(tmp_map, "w", encoding="utf-8") as f:
+                for cpid, (cuser, cip) in cached.items():
+                    if cpid in active_starts:
+                        f.write(f"{cpid}\t{active_starts[cpid]}\t{cuser}\t{cip or '-'}\n")
+            os.replace(tmp_map, DROPBEAR_MAP_FILE)
+        except OSError:
+            pass
+
+    results = []
+    for cpid, (cuser, cip) in cached.items():
+        if cpid not in active_starts:
+            continue
+        if allowed_usernames is not None and cuser not in allowed_usernames:
+            continue
+        results.append({"pid": cpid, "username": cuser, "client_ip": "" if cip == "-" else cip})
+    return results
+
+def kill_dropbear_sessions_for_user(username):
+    for s in get_dropbear_sessions({username}):
+        run_cmd(["kill", "-9", str(s["pid"])], ignore_errors=True)
+
 def get_online_sessions(target_user=None):
     managed_users = set(u["username"] for u in read_db())
     if target_user and target_user not in managed_users:
         return 0
-    
-    user_pids = {}
-    try:
-        code, out, _ = run_cmd(["ps", "-C", "sshd,sshd-session", "-o", "pid=,user="], ignore_errors=True)
-        if code == 0 and out:
-            for line in out.strip().splitlines():
-                parts = line.split()
-                if len(parts) != 2:
-                    continue
-                pid, owner = parts
-                if owner in ("root", "sshd", ""):
-                    continue
-                if owner not in managed_users:
-                    continue
-                if target_user and owner != target_user:
-                    continue
-                if owner not in user_pids:
-                    user_pids[owner] = set()
-                user_pids[owner].add(pid)
-    except Exception as e:
-        print(f"Error checking online sessions: {e}", file=sys.stderr)
-        
+    allowed = {target_user} if target_user else managed_users
+    user_pids = get_online_sessions_for_users(allowed)
     if target_user:
         return len(user_pids.get(target_user, set()))
-    else:
-        return sum(len(pids) for pids in user_pids.values())
+    return sum(len(pids) for pids in user_pids.values())
 
 def get_online_sessions_for_users(usernames):
-    """Get online session counts for a set of usernames efficiently (single ps call)."""
+    """Get online session counts for a set of usernames efficiently (OpenSSH + Dropbear)."""
     user_pids = {}
+    if not usernames:
+        return user_pids
     try:
         code, out, _ = run_cmd(["ps", "-C", "sshd,sshd-session", "-o", "pid=,user="], ignore_errors=True)
         if code == 0 and out:
@@ -444,13 +514,11 @@ def get_online_sessions_for_users(usernames):
                 if len(parts) != 2:
                     continue
                 pid, owner = parts
-                if owner in ("root", "sshd", ""):
+                if owner in ("root", "sshd", "") or owner not in usernames:
                     continue
-                if owner not in usernames:
-                    continue
-                if owner not in user_pids:
-                    user_pids[owner] = set()
-                user_pids[owner].add(pid)
+                user_pids.setdefault(owner, set()).add(str(pid))
+        for ds in get_dropbear_sessions(set(usernames)):
+            user_pids.setdefault(ds["username"], set()).add(str(ds["pid"]))
     except Exception as e:
         print(f"Error checking online sessions: {e}", file=sys.stderr)
     return user_pids
@@ -605,6 +673,16 @@ def get_detailed_sessions(allowed_usernames=None):
                 "tty": info.get("tty", "tunnel"),
                 "started": info.get("started", ""),
                 "client_ip": info.get("client_ip", ""),
+            })
+    seen_pids = {s["pid"] for s in sessions_list}
+    for ds in get_dropbear_sessions(managed):
+        if ds["pid"] not in seen_pids:
+            sessions_list.append({
+                "pid": ds["pid"],
+                "username": ds["username"],
+                "tty": "dropbear",
+                "started": "",
+                "client_ip": ds["client_ip"],
             })
     return sessions_list
 
@@ -2270,12 +2348,23 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     if code2 == 0:
                         running = True
                         
+            port_disp = p["port"]
+            if p["service"] == "dropbear" and os.path.exists(DROPBEAR_CONF):
+                try:
+                    with open(DROPBEAR_CONF, "r", encoding="utf-8") as dbf:
+                        for dbl in dbf:
+                            if dbl.strip().startswith("DROPBEAR_PORTS="):
+                                v = dbl.split("=", 1)[1].strip().strip('"').strip("'")
+                                if v:
+                                    port_disp = v
+                except Exception:
+                    pass
             procs.append({
                 "name": p["name"],
                 "service": p["service"],
                 "installed": installed,
                 "running": running,
-                "port": p["port"]
+                "port": port_disp
             })
         return procs
 
@@ -2662,6 +2751,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             with open(os.path.join(BW_DIR, f"{username}.admin_locked"), "w", encoding="utf-8") as f:
                 f.write("1\n")
             run_cmd(["usermod", "-L", username])
+            kill_dropbear_sessions_for_user(username)
             run_cmd(["killall", "-u", username, "-9"], ignore_errors=True)
             log_audit(session.get("username", ""), "user_lock", target=username, ip=self._client_ip())
             record_user_sync_upsert(username)
@@ -2741,6 +2831,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 run_cmd(["kill", "-9", str(pid_int)], ignore_errors=True)
                 log_audit(session.get("username", ""), "user_kick_pid", target=username, detail=f"pid={pid_int}", ip=self._client_ip())
                 return self.send_json(200, {"success": True, "kicked": [pid_int]})
+            kill_dropbear_sessions_for_user(username)
             run_cmd(["pkill", "-9", "-u", username], ignore_errors=True)
             log_audit(session.get("username", ""), "user_kick", target=username, ip=self._client_ip())
             self.send_json(200, {"success": True})
@@ -3061,6 +3152,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     run_cmd(["usermod", "-U", un], ignore_errors=True)
             else:
                 run_cmd(["usermod", "-L", un], ignore_errors=True)
+                kill_dropbear_sessions_for_user(un)
                 run_cmd(["killall", "-u", un, "-9"], ignore_errors=True)
 
         # Invalidate reseller's panel sessions when disabling
