@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kabuti Autoscript v1.2.0 - Full-Control Telegram Admin Bot (pure Python 3 stdlib)."""
+"""Kabuti Autoscript v1.3.0 - Full-Control Telegram Admin Bot (pure Python 3 stdlib)."""
 import datetime
 import json
 import os
@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 CONFIG_FILE = os.environ.get("KABUTI_BOT_CONF", "/etc/kabuti-autoscript/telegram.conf")
 DB_DIR = "/etc/kabuti-autoscript"
 USERS_PER_PAGE = 8
@@ -23,6 +23,8 @@ USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{3,32}$")
 # In-memory per-admin interactive wizard state: chat_id -> {"step": str, "data": dict, "ts": float}
 STATES = {}
 STATE_TTL_SEC = 600
+# In-memory per-admin active target node: chat_id -> {"id": "local"|node_id, "name": str, "country": str}
+ACTIVE_NODE = {}
 
 
 def load_config(path=CONFIG_FILE):
@@ -118,6 +120,42 @@ def clear_state(chat_id):
     STATES.pop(int(chat_id), None)
 
 
+def get_active_node(chat_id):
+    if chat_id is None:
+        return {"id": "local", "name": "Local", "country": ""}
+    return ACTIVE_NODE.get(int(chat_id), {"id": "local", "name": "Local", "country": ""})
+
+
+def set_active_node(chat_id, node_id, name="", country=""):
+    if chat_id is None:
+        return
+    if not node_id or node_id == "local":
+        ACTIVE_NODE.pop(int(chat_id), None)
+    else:
+        ACTIVE_NODE[int(chat_id)] = {"id": node_id, "name": name or node_id, "country": country or ""}
+
+
+def scoped_panel(local_panel, chat_id):
+    active = get_active_node(chat_id)
+    if active["id"] == "local":
+        return local_panel
+    return NodePanelProxy(local_panel, active["id"])
+
+
+class NodePanelProxy:
+    """Routes Panel API calls through local panel's /api/nodes/{id}/action proxy."""
+    def __init__(self, local_panel, node_id):
+        self.local_panel = local_panel
+        self.node_id = node_id
+
+    def request(self, method, path, body=None, timeout=15):
+        nid = urllib.parse.quote(self.node_id, safe="")
+        payload = {"method": method, "path": path}
+        if body is not None:
+            payload["body"] = body
+        return self.local_panel.request("POST", f"/api/nodes/{nid}/action", payload, timeout=timeout)
+
+
 class PanelClient:
     def __init__(self, base_url, api_key):
         self.base_url = base_url.rstrip("/")
@@ -166,6 +204,8 @@ class TelegramClient:
             {"command": "trial", "description": "Create quick trial account"},
             {"command": "bulk", "description": "Bulk create: /bulk pfx qty days"},
             {"command": "online", "description": "Live SSH sessions & kick"},
+            {"command": "nodes", "description": "Switch/manage VPS nodes"},
+            {"command": "strikes", "description": "Multi-login strikes & locks"},
             {"command": "resellers", "description": "Manage resellers & credits"},
             {"command": "services", "description": "Service status & restart"},
             {"command": "status", "description": "Server overview"},
@@ -236,9 +276,18 @@ class TelegramClient:
 
 
 # --- KEYBOARDS & VIEWS ---
-def home_view():
+def active_node_badge(chat_id):
+    n = get_active_node(chat_id)
+    if n["id"] == "local":
+        return "📍 Local"
+    cc = f" ({html_esc(n['country'])})" if n.get("country") else ""
+    return f"🌍 {html_esc(n['name'])}{cc}"
+
+
+def home_view(chat_id=None):
     text = (
         f"<b>🛡️ Kabuti Autoscript Control Center</b> <code>v{APP_VERSION}</code>\n"
+        f"Active Node: <b>{active_node_badge(chat_id)}</b>\n"
         "<i>Select an action below or type /help for commands.</i>"
     )
     kb = {
@@ -246,6 +295,7 @@ def home_view():
             [{"text": "👥 Users", "callback_data": "ul:all:0"}, {"text": "🟢 Online", "callback_data": "on:0"}],
             [{"text": "➕ Create User", "callback_data": "wz:start"}, {"text": "⏱ Quick Trial", "callback_data": "tr:menu"}],
             [{"text": "🔍 Search User", "callback_data": "wz:search"}, {"text": "🤝 Resellers", "callback_data": "rl:0"}],
+            [{"text": "🌐 Nodes", "callback_data": "nd:list"}, {"text": "⚠️ Strikes", "callback_data": "st:view"}],
             [{"text": "📡 Services", "callback_data": "sv:list"}, {"text": "📊 Status", "callback_data": "sys:status"}],
             [{"text": "🩺 Health", "callback_data": "sys:health"}, {"text": "📜 Audit Log", "callback_data": "sys:audit"}],
             [{"text": "💾 Backup Now", "callback_data": "sys:backup"}, {"text": "❓ Commands", "callback_data": "sys:help"}],
@@ -440,6 +490,18 @@ def build_user_card_view(panel, username):
     bw_used = fmt_bw(u.get("total_used_bytes", 0))
     bw_lim = f"{u.get('bandwidth_gb', 0)} GB" if u.get("bandwidth_gb", 0) else "∞"
     daily_lim = f"{u.get('daily_bandwidth_gb', 0)} GB/day" if u.get("daily_bandwidth_gb", 0) else "∞"
+    strikes = int(u.get("strikes", 0) or 0)
+    strike_until = int(u.get("strike_until", 0) or 0)
+    strike_banned = bool(u.get("strike_banned"))
+    strike_line = ""
+    if strike_banned:
+        strike_line = f"\nStrikes: <b>⛔ Auto-banned</b> ({strikes} strike(s))"
+    elif strike_until > 0:
+        until_s = datetime.datetime.utcfromtimestamp(strike_until).strftime("%H:%M UTC")
+        strike_line = f"\nStrikes: <b>⏳ Temp-locked until {until_s}</b> ({strikes} strike(s))"
+    elif strikes > 0:
+        strike_line = f"\nStrikes: <b>⚠️ {strikes}</b>"
+
     text = (
         f"<b>👤 User: <code>{html_esc(u['username'])}</code></b>\n"
         f"Status: {status}\n"
@@ -448,20 +510,21 @@ def build_user_card_view(panel, username):
         f"Sessions: <b>{u.get('online_sessions', 0)}</b> / {u.get('conn_limit', 1)}\n"
         f"Bandwidth: <code>{bw_used}</code> / <code>{bw_lim}</code> (Daily: {daily_lim})\n"
         f"Type: {html_esc(u.get('account_type', '-'))} | Owner: {html_esc(u.get('owner', 'admin'))}"
+        f"{strike_line}"
     )
     un = u["username"]
     lk_btn = {"text": "🔓 Unlock", "callback_data": f"ua:unlock:{un}"} if u.get("is_locked") else {"text": "🔒 Lock", "callback_data": f"ua:lock:{un}"}
-    kb = {
-        "inline_keyboard": [
-            [{"text": "🔄 +7d", "callback_data": f"ur:{un}:7"}, {"text": "🔄 +30d", "callback_data": f"ur:{un}:30"}],
-            [{"text": "🔑 Reset Pass", "callback_data": f"up:{un}"}, {"text": "📱 Devices", "callback_data": f"ud:{un}"}],
-            [{"text": "📊 BW Limit", "callback_data": f"ub:{un}"}, {"text": "♻️ Reset BW", "callback_data": f"ua:reset-bandwidth:{un}"}],
-            [lk_btn, {"text": "⚡ Kick", "callback_data": f"ua:kick:{un}"}],
-            [{"text": "📋 Customer Card", "callback_data": f"uc:{un}"}, {"text": "🗑 Delete", "callback_data": f"ux:{un}"}],
-            [{"text": "◀ Users", "callback_data": "ul:all:0"}, {"text": "🏠 Menu", "callback_data": "home"}],
-        ]
-    }
-    return text, kb
+    rows = [
+        [{"text": "🔄 +7d", "callback_data": f"ur:{un}:7"}, {"text": "🔄 +30d", "callback_data": f"ur:{un}:30"}],
+        [{"text": "🔑 Reset Pass", "callback_data": f"up:{un}"}, {"text": "📱 Devices", "callback_data": f"ud:{un}"}],
+        [{"text": "📊 BW Limit", "callback_data": f"ub:{un}"}, {"text": "♻️ Reset BW", "callback_data": f"ua:reset-bandwidth:{un}"}],
+        [lk_btn, {"text": "⚡ Kick", "callback_data": f"ua:kick:{un}"}],
+    ]
+    if strikes > 0 or strike_until > 0 or strike_banned:
+        rows.append([{"text": "🧹 Reset Strikes", "callback_data": f"ua:reset-strikes:{un}"}])
+    rows.append([{"text": "📋 Customer Card", "callback_data": f"uc:{un}"}, {"text": "🗑 Delete", "callback_data": f"ux:{un}"}])
+    rows.append([{"text": "◀ Users", "callback_data": "ul:all:0"}, {"text": "🏠 Menu", "callback_data": "home"}])
+    return text, {"inline_keyboard": rows}
 
 
 def build_resellers_view(panel):
@@ -536,6 +599,79 @@ def build_trial_menu():
     }
 
 
+def build_nodes_view(local_panel, chat_id):
+    code, d = local_panel.request("GET", "/api/nodes?check=1")
+    active_id = get_active_node(chat_id)["id"]
+    lines = ["<b>🌐 Multi-Server Nodes</b>"]
+    local_mark = " ✓" if active_id == "local" else ""
+    lines.append(f"• 📍 <b>Local Server</b>{local_mark}")
+    rows = [[{"text": f"📍 Local{local_mark}", "callback_data": "nd:use:local"}]]
+    nodes = d.get("nodes", []) if code == 200 else []
+    if code != 200:
+        lines.append(f"<i>Remote check error ({code}): {html_esc(d.get('error', 'Failed'))}</i>")
+    elif not nodes:
+        lines.append("<i>No remote VPS nodes added yet.</i>")
+    else:
+        for n in nodes:
+            nid = n.get("id", "")
+            cc = f" ({html_esc(n['country'])})" if n.get("country") else ""
+            mark = " ✓" if active_id == nid else ""
+            if n.get("online"):
+                lines.append(
+                    f"• 🟢 <b>{html_esc(n.get('name', nid))}</b>{cc} [<code>{html_esc(nid)}</code>]{mark} — "
+                    f"Users: {n.get('user_count', 0)}, Online: {n.get('online_sessions', 0)}, RAM: {n.get('ram_percent', 0)}%"
+                )
+            else:
+                lines.append(
+                    f"• 🔴 <b>{html_esc(n.get('name', nid))}</b>{cc} [<code>{html_esc(nid)}</code>]{mark} — "
+                    f"<i>{html_esc(n.get('error', 'offline'))}</i>"
+                )
+            rows.append([{"text": f"{'🟢' if n.get('online') else '🔴'} {n.get('name', nid)}{mark}", "callback_data": f"nd:use:{nid}"}])
+    lines.append("\n<i>Add: /addnode &lt;id&gt; &lt;name&gt; &lt;url&gt; &lt;api_key&gt; [cc]\nRemove: /delnode &lt;id&gt;</i>")
+    rows.append([{"text": "🔄 Refresh", "callback_data": "nd:list"}, {"text": "🏠 Menu", "callback_data": "home"}])
+    return "\n".join(lines), {"inline_keyboard": rows}
+
+
+def build_strikes_view(panel):
+    code, d = panel.request("GET", "/api/strikes")
+    if code != 200:
+        return f"❌ Error ({code}): {html_esc(d.get('error', 'Failed'))}", back_home_kb()
+    cfg = d.get("config", {})
+    en = bool(cfg.get("enabled", True))
+    win = cfg.get("window_min", 60)
+    tlock = cfg.get("temp_lock_min", 15)
+    thresh = cfg.get("ban_threshold", 3)
+    lines = [
+        "<b>⚠️ Smart Multi-Login Strike System</b>",
+        f"Status: <b>{'🟢 Enabled' if en else '⚪ Disabled'}</b> | Window: <b>{win}m</b>",
+        f"Strike 2+: Temp-lock <b>{tlock}m</b> | Auto-ban at: <b>{thresh}</b> strikes",
+    ]
+    rows = [[{"text": "🔴 Disable" if en else "🟢 Enable", "callback_data": "st:toggle"}]]
+    offenders = d.get("offenders", [])
+    if offenders:
+        lines.append("\n<b>Active Offenders:</b>")
+        for o in offenders[:10]:
+            un = o["username"]
+            badge = "⛔ Banned" if o.get("strike_banned") else ("⏳ Temp-locked" if o.get("strike_until", 0) > 0 else f"⚠️ {o.get('strikes', 0)}")
+            lines.append(f"• <code>{html_esc(un)}</code> — {badge} ({o.get('strikes', 0)}/{thresh})")
+            rows.append([
+                {"text": f"👤 {un}", "callback_data": f"uv:{un}"},
+                {"text": f"🧹 Reset {un}", "callback_data": f"st:reset:{un}"},
+            ])
+    else:
+        lines.append("\n<i>No active offenders right now.</i>")
+    events = d.get("events", [])[:6]
+    if events:
+        lines.append("\n<b>Recent Events:</b>")
+        for ev in events:
+            lines.append(
+                f"• <code>{html_esc(ev.get('user', '-'))}</code> → <b>{html_esc(ev.get('action', ''))}</b> "
+                f"({ev.get('strikes', 0)}/{ev.get('threshold', thresh)}) <i>{html_esc(ev.get('ts', ''))}</i>"
+            )
+    rows.append([{"text": "🔄 Refresh", "callback_data": "st:view"}, {"text": "🏠 Menu", "callback_data": "home"}])
+    return "\n".join(lines), {"inline_keyboard": rows}
+
+
 def build_audit_view(panel):
     code, d = panel.request("GET", "/api/audit")
     if code != 200:
@@ -587,14 +723,15 @@ def handle_wizard_text(chat_id, text, panel):
     step = st["step"]
     data = st["data"]
     val = text.strip()
+    active_panel = scoped_panel(panel, chat_id)
 
     if val.lower() == "/cancel":
         clear_state(chat_id)
-        return home_view()
+        return home_view(chat_id)
 
     if step == "search":
         clear_state(chat_id)
-        return build_users_list_view(panel, flt="all", page=0, query=val)
+        return build_users_list_view(active_panel, flt="all", page=0, query=val)
 
     if step == "create_user":
         if not USERNAME_RE.match(val):
@@ -634,7 +771,7 @@ def handle_wizard_text(chat_id, text, panel):
             return "❌ Enter bandwidth in GB (0 = unlimited).", None
         data["bandwidth_gb"] = bw
         clear_state(chat_id)
-        return _finish_wizard_create(panel, data)
+        return _finish_wizard_create(active_panel, data)
 
     clear_state(chat_id)
     return None
@@ -672,9 +809,43 @@ def _wizard_bw_view(data):
 
 
 def handle_callback(data, chat_id, panel, tg=None):
+    local_panel = panel
+    panel = scoped_panel(local_panel, chat_id)
+
     if data == "home":
         clear_state(chat_id)
-        return home_view()
+        return home_view(chat_id)
+    if data == "nd:list":
+        return build_nodes_view(local_panel, chat_id)
+    if data.startswith("nd:use:"):
+        target_id = data[7:]
+        if target_id == "local":
+            set_active_node(chat_id, "local")
+        else:
+            code, nd = local_panel.request("GET", "/api/nodes")
+            found = next((n for n in (nd.get("nodes", []) if code == 200 else []) if n.get("id") == target_id), None)
+            if found:
+                set_active_node(chat_id, target_id, found.get("name", target_id), found.get("country", ""))
+            else:
+                set_active_node(chat_id, target_id, target_id, "")
+        return home_view(chat_id)
+    if data == "st:view":
+        return build_strikes_view(panel)
+    if data == "st:toggle":
+        code, sd = panel.request("GET", "/api/strikes")
+        if code == 200:
+            cfg = sd.get("config", {})
+            panel.request("PUT", "/api/strikes/config", {
+                "enabled": not bool(cfg.get("enabled", True)),
+                "window_min": int(cfg.get("window_min", 60)),
+                "temp_lock_min": int(cfg.get("temp_lock_min", 15)),
+                "ban_threshold": int(cfg.get("ban_threshold", 3)),
+            })
+        return build_strikes_view(panel)
+    if data.startswith("st:reset:"):
+        un = data[9:]
+        panel.request("POST", f"/api/users/{urllib.parse.quote(un, safe='')}/reset-strikes", {})
+        return build_strikes_view(panel)
     if data == "sys:status":
         return build_status_view(panel)
     if data == "sys:health":
@@ -682,9 +853,9 @@ def handle_callback(data, chat_id, panel, tg=None):
     if data == "sys:audit":
         return build_audit_view(panel)
     if data == "sys:help":
-        return handle_command_with_kb("/help", panel)
+        return handle_command_with_kb("/help", local_panel, tg=tg, chat_id=chat_id)
     if data == "sys:backup":
-        msg = handle_command("/backup", panel, tg=tg, chat_id=chat_id)
+        msg = handle_command("/backup", local_panel, tg=tg, chat_id=chat_id)
         return msg, back_home_kb()
 
     if data.startswith("on:"):
@@ -801,7 +972,7 @@ def handle_callback(data, chat_id, panel, tg=None):
     # Wizard callbacks
     if data == "wz:cancel":
         clear_state(chat_id)
-        return home_view()
+        return home_view(chat_id)
     if data == "wz:search":
         set_state(chat_id, "search")
         return "🔍 Send a username (or part of it) to search. Send /cancel to abort.", {
@@ -842,42 +1013,61 @@ def handle_callback(data, chat_id, panel, tg=None):
         return _finish_wizard_create(panel, st["data"])
 
     if data.startswith("cmd:"):
-        return handle_command_with_kb(data[4:], panel, tg=tg, chat_id=chat_id)
-    return home_view()
+        return handle_command_with_kb(data[4:], local_panel, tg=tg, chat_id=chat_id)
+    return home_view(chat_id)
 
 
 def handle_command_with_kb(text, panel, tg=None, chat_id=None):
+    local_panel = panel
+    active_panel = scoped_panel(local_panel, chat_id)
     parts = text.strip().split()
     if not parts:
-        return home_view()
+        return home_view(chat_id)
     cmd = parts[0].split("@")[0].lower()
     args = parts[1:]
 
     if cmd in ("/start", "/menu"):
         if chat_id is not None:
             clear_state(chat_id)
-        return home_view()
+        return home_view(chat_id)
     if cmd == "/cancel":
         if chat_id is not None:
             clear_state(chat_id)
-        return home_view()
+        return home_view(chat_id)
+    if cmd == "/nodes":
+        return build_nodes_view(local_panel, chat_id)
+    if cmd == "/node":
+        if not args:
+            return build_nodes_view(local_panel, chat_id)
+        tid = args[0].strip()
+        if tid.lower() == "local":
+            set_active_node(chat_id, "local")
+            return home_view(chat_id)
+        code, nd = local_panel.request("GET", "/api/nodes")
+        found = next((n for n in (nd.get("nodes", []) if code == 200 else []) if n.get("id") == tid), None)
+        if not found:
+            return f"❌ Node <code>{html_esc(tid)}</code> not found.", back_home_kb()
+        set_active_node(chat_id, tid, found.get("name", tid), found.get("country", ""))
+        return home_view(chat_id)
+    if cmd == "/strikes":
+        return build_strikes_view(active_panel)
     if cmd == "/status":
-        return build_status_view(panel)
+        return build_status_view(active_panel)
     if cmd == "/health":
-        return build_health_view(panel)
+        return build_health_view(active_panel)
     if cmd == "/online":
-        return build_online_view(panel)
+        return build_online_view(active_panel)
     if cmd == "/users":
         flt = args[0].lower() if args and args[0].lower() in ("all", "online", "active", "locked", "expired") else "all"
-        return build_users_list_view(panel, flt=flt, page=0)
+        return build_users_list_view(active_panel, flt=flt, page=0)
     if cmd == "/user" and args:
-        return build_user_card_view(panel, args[0])
+        return build_user_card_view(active_panel, args[0])
     if cmd == "/find":
         if not args:
             if chat_id is not None:
                 set_state(chat_id, "search")
             return "🔍 Send a username to search:", {"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "wz:cancel"}]]}
-        return build_users_list_view(panel, flt="all", page=0, query=" ".join(args))
+        return build_users_list_view(active_panel, flt="all", page=0, query=" ".join(args))
     if cmd == "/create" and not args:
         if chat_id is not None:
             set_state(chat_id, "create_user")
@@ -885,13 +1075,14 @@ def handle_command_with_kb(text, panel, tg=None, chat_id=None):
             "inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "wz:cancel"}]]
         }
     if cmd == "/resellers":
-        return build_resellers_view(panel)
+        return build_resellers_view(active_panel)
     if cmd == "/services":
-        return build_services_view(panel)
+        return build_services_view(active_panel)
     if cmd == "/audit":
-        return build_audit_view(panel)
+        return build_audit_view(active_panel)
 
-    return handle_command(text, panel, tg=tg, chat_id=chat_id), back_home_kb()
+    target_p = local_panel if cmd in ("/addnode", "/delnode", "/backup") else active_panel
+    return handle_command(text, target_p, tg=tg, chat_id=chat_id), back_home_kb()
 
 
 def handle_command(text, panel, tg=None, chat_id=None):
@@ -914,7 +1105,9 @@ def handle_command(text, panel, tg=None, chat_id=None):
             "/renew &lt;user&gt; &lt;days&gt; | /pass &lt;user&gt; &lt;new|auto&gt;\n"
             "/limit &lt;user&gt; &lt;conn&gt; | /bw &lt;user&gt; &lt;gb&gt;\n"
             "/lock &lt;user&gt; | /unlock &lt;user&gt; | /kick &lt;user&gt; [pid]\n"
-            "/resetbw &lt;user&gt; | /delete &lt;user&gt;\n"
+            "/resetbw &lt;user&gt; | /resetstrikes &lt;user&gt; | /delete &lt;user&gt;\n"
+            "/nodes | /node &lt;id|local&gt; | /addnode &lt;id&gt; &lt;name&gt; &lt;url&gt; &lt;key&gt; [cc] | /delnode &lt;id&gt;\n"
+            "/strikes — Multi-login strikes &amp; auto-lock rules\n"
             "/resellers | /addreseller &lt;u&gt; &lt;p|auto&gt; &lt;days&gt; &lt;max&gt;\n"
             "/services | /status | /health | /audit | /backup"
         )
@@ -937,6 +1130,31 @@ def handle_command(text, panel, tg=None, chat_id=None):
         return build_services_view(panel)[0]
     if cmd == "/audit":
         return build_audit_view(panel)[0]
+    if cmd == "/strikes":
+        return build_strikes_view(panel)[0]
+    if cmd == "/nodes":
+        return build_nodes_view(panel, chat_id)[0]
+    if cmd == "/addnode":
+        if len(args) < 4:
+            return "Usage: /addnode &lt;id&gt; &lt;name&gt; &lt;url&gt; &lt;api_key&gt; [country]"
+        nid, name, url, api_key = args[0], args[1], args[2], args[3]
+        country = args[4] if len(args) > 4 else ""
+        code, d = panel.request("POST", "/api/nodes", {
+            "id": nid, "name": name, "url": url, "api_key": api_key, "country": country,
+        })
+        if code != 200:
+            return f"❌ Error ({code}): {html_esc(d.get('error', 'Failed'))}"
+        return f"✅ Added node <code>{html_esc(nid)}</code> ({html_esc(name)}). Use /node {html_esc(nid)} to switch."
+    if cmd == "/delnode":
+        if not args:
+            return "Usage: /delnode &lt;id&gt;"
+        nid = args[0]
+        code, d = panel.request("DELETE", f"/api/nodes/{urllib.parse.quote(nid, safe='')}")
+        if code != 200:
+            return f"❌ Error ({code}): {html_esc(d.get('error', 'Failed'))}"
+        if chat_id is not None and get_active_node(chat_id)["id"] == nid:
+            set_active_node(chat_id, "local")
+        return f"🗑 Removed node <code>{html_esc(nid)}</code>."
 
     if cmd == "/create":
         if len(args) < 3:
@@ -1033,10 +1251,15 @@ def handle_command(text, panel, tg=None, chat_id=None):
             return f"❌ Error ({code}): {html_esc(d.get('error', 'Failed'))}"
         return f"📊 Bandwidth limit for <code>{html_esc(args[0])}</code> set to <b>{gb} GB</b>."
 
-    if cmd in ("/lock", "/unlock", "/resetbw"):
+    if cmd in ("/lock", "/unlock", "/resetbw", "/resetstrikes"):
         if not args:
             return f"Usage: {cmd} &lt;user&gt;"
-        action = {"/lock": "lock", "/unlock": "unlock", "/resetbw": "reset-bandwidth"}[cmd]
+        action = {
+            "/lock": "lock",
+            "/unlock": "unlock",
+            "/resetbw": "reset-bandwidth",
+            "/resetstrikes": "reset-strikes",
+        }[cmd]
         un = urllib.parse.quote(args[0], safe="")
         code, d = panel.request("POST", f"/api/users/{un}/{action}")
         if code != 200:
@@ -1097,15 +1320,58 @@ def handle_command(text, panel, tg=None, chat_id=None):
     return "Unknown command. Send /help to list commands."
 
 
+def poll_strike_alerts(panel, seen_keys, seeded):
+    """Fetch strike events and return new alert messages (seeds silently on first run)."""
+    code, sd = panel.request("GET", "/api/strikes")
+    if code != 200:
+        return [], seen_keys, seeded
+    events = sd.get("events", [])
+    messages = []
+    if not seeded:
+        for ev in events:
+            seen_keys.add((ev.get("ts", ""), ev.get("user", ""), ev.get("action", "")))
+        return [], seen_keys, True
+    for ev in reversed(events):
+        key = (ev.get("ts", ""), ev.get("user", ""), ev.get("action", ""))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        act = ev.get("action", "")
+        if act in ("temp_lock", "auto_lock"):
+            icon = "⛔" if act == "auto_lock" else "⏳"
+            label = "Permanent Auto-Lock" if act == "auto_lock" else "Temp-Lock"
+            messages.append(
+                f"{icon} <b>Multi-Login Strike Alert ({label})</b>\n"
+                f"User: <code>{html_esc(ev.get('user', '-'))}</code>\n"
+                f"Strikes: <b>{ev.get('strikes', 0)}/{ev.get('threshold', 3)}</b> — {html_esc(ev.get('detail', ''))}"
+            )
+    if len(seen_keys) > 600:
+        seen_keys = set(list(seen_keys)[-300:])
+    return messages, seen_keys, True
+
+
 def alert_loop(cfg, panel, tg, stop_event):
     last_alerts = {}
     last_backup_day = ""
     last_expiry_day = ""
+    last_dash_check = 0.0
+    seen_strike_keys = set()
+    strike_seeded = False
+    tick_sec = min(cfg["alert_interval"], 30)
     while not stop_event.is_set():
-        stop_event.wait(cfg["alert_interval"])
+        stop_event.wait(tick_sec)
         if stop_event.is_set():
             break
         now = time.time()
+        strike_msgs, seen_strike_keys, strike_seeded = poll_strike_alerts(panel, seen_strike_keys, strike_seeded)
+        for sm in strike_msgs:
+            for admin_id in cfg["admin_set"]:
+                tg.send_message(admin_id, sm)
+
+        if now - last_dash_check < cfg["alert_interval"]:
+            continue
+        last_dash_check = now
+
         code, d = panel.request("GET", "/api/dashboard")
         if code == 200:
             alerts = []

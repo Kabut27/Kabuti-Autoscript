@@ -18,6 +18,7 @@ class FakePanel:
 class BotTests(unittest.TestCase):
     def setUp(self):
         kabuti_bot.STATES.clear()
+        kabuti_bot.ACTIVE_NODE.clear()
 
     def test_load_config_and_admin_allowlist(self):
         with tempfile.NamedTemporaryFile("w", delete=False) as f:
@@ -94,6 +95,66 @@ class BotTests(unittest.TestCase):
         self.assertIn("rs1", txt)
         txt, _ = kabuti_bot.handle_callback("sr:kabutiproxy", 111, panel)
         self.assertIn("Restarted", txt)
+
+    def test_multi_node_routing_and_commands(self):
+        panel = FakePanel({
+            ("POST", "/api/nodes"): (200, {"success": True, "node": {"id": "de1", "name": "Germany", "country": "DE", "has_key": True}}),
+            ("GET", "/api/nodes"): (200, {"nodes": [{"id": "de1", "name": "Germany", "country": "DE", "has_key": True}]}),
+            ("GET", "/api/nodes?check=1"): (200, {"nodes": [{"id": "de1", "name": "Germany", "country": "DE", "online": True, "user_count": 4, "online_sessions": 2, "ram_percent": 31}]}),
+            ("POST", "/api/nodes/de1/action"): (200, {"users": [{"username": "de_user", "password": "pw", "expire_date": "2027-01-23", "conn_limit": 1, "bandwidth_gb": 0, "is_locked": False, "is_expired": False, "online_sessions": 0}]}),
+            ("DELETE", "/api/nodes/de1"): (200, {"success": True}),
+        })
+        add_msg = kabuti_bot.handle_command("/addnode de1 Germany https://de1.example.com kbt_secret DE", panel, chat_id=111)
+        self.assertIn("de1", add_msg)
+        nodes_txt, _ = kabuti_bot.handle_command_with_kb("/nodes", panel, chat_id=111)
+        self.assertIn("Germany", nodes_txt)
+        home_txt, _ = kabuti_bot.handle_command_with_kb("/node de1", panel, chat_id=111)
+        self.assertIn("Germany (DE)", home_txt)
+        users_txt, users_kb = kabuti_bot.handle_command_with_kb("/users", panel, chat_id=111)
+        self.assertIn("1 total", users_txt)
+        self.assertTrue(any("de_user" in b["text"] for row in users_kb["inline_keyboard"] for b in row))
+        self.assertEqual(panel.calls[-1], ("POST", "/api/nodes/de1/action", {"method": "GET", "path": "/api/users"}))
+        del_msg = kabuti_bot.handle_command("/delnode de1", panel, chat_id=111)
+        self.assertIn("Removed", del_msg)
+        self.assertEqual(kabuti_bot.get_active_node(111)["id"], "local")
+
+    def test_strikes_view_reset_and_alerts(self):
+        panel = FakePanel({
+            ("GET", "/api/strikes"): (200, {
+                "config": {"enabled": True, "window_min": 60, "temp_lock_min": 15, "ban_threshold": 3},
+                "offenders": [{"username": "alice", "strikes": 2, "strike_until": 1900000000, "strike_banned": False}],
+                "events": [{"ts": "2026-12-24T01:00:00Z", "user": "alice", "action": "temp_lock", "strikes": 2, "threshold": 3, "detail": "temp_lock_15m"}],
+            }),
+            ("PUT", "/api/strikes/config"): (200, {"success": True}),
+            ("POST", "/api/users/alice/reset-strikes"): (200, {"success": True}),
+            ("GET", "/api/users"): (200, {"users": [
+                {"username": "alice", "password": "pw", "expire_date": "2027-01-23", "conn_limit": 1, "bandwidth_gb": 0, "daily_bandwidth_gb": 0, "total_used_bytes": 0, "is_locked": True, "is_expired": False, "online_sessions": 0, "owner": "admin", "account_type": "web", "strikes": 3, "strike_until": 0, "strike_banned": True},
+            ]}),
+        })
+        st_txt, st_kb = kabuti_bot.handle_callback("st:view", 111, panel)
+        self.assertIn("Temp-locked", st_txt)
+        self.assertTrue(any(b["callback_data"] == "st:reset:alice" for row in st_kb["inline_keyboard"] for b in row))
+        kabuti_bot.handle_callback("st:toggle", 111, panel)
+        self.assertIn(("PUT", "/api/strikes/config", {"enabled": False, "window_min": 60, "temp_lock_min": 15, "ban_threshold": 3}), panel.calls)
+        kabuti_bot.handle_callback("st:reset:alice", 111, panel)
+        self.assertIn(("POST", "/api/users/alice/reset-strikes", {}), panel.calls)
+
+        card_txt, card_kb = kabuti_bot.build_user_card_view(panel, "alice")
+        self.assertIn("Auto-banned", card_txt)
+        self.assertTrue(any(b["callback_data"] == "ua:reset-strikes:alice" for row in card_kb["inline_keyboard"] for b in row))
+        max_user = "a" * 32
+        self.assertLessEqual(len(f"ua:reset-strikes:{max_user}"), 64)
+        self.assertLessEqual(len(f"st:reset:{max_user}"), 64)
+
+        msgs, seen, seeded = kabuti_bot.poll_strike_alerts(panel, set(), False)
+        self.assertEqual(msgs, [])
+        self.assertTrue(seeded)
+        panel.routes[("GET", "/api/strikes")][1]["events"].insert(
+            0, {"ts": "2026-12-24T01:05:00Z", "user": "alice", "action": "auto_lock", "strikes": 3, "threshold": 3, "detail": "perm_lock_multi_login"}
+        )
+        msgs2, _, _ = kabuti_bot.poll_strike_alerts(panel, seen, seeded)
+        self.assertEqual(len(msgs2), 1)
+        self.assertIn("Permanent Auto-Lock", msgs2[0])
 
 
 if __name__ == "__main__":

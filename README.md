@@ -1,6 +1,6 @@
 <div align="center">
   <img src="https://img.shields.io/badge/Kabuti-Autoscript-blue?style=for-the-badge&logo=shield" alt="Kabuti Autoscript" />
-  <h1>🛡️ Kabuti Autoscript v1.2.0</h1>
+  <h1>🛡️ Kabuti Autoscript v1.3.0</h1>
   <p><b>The ultimate, lightning-fast, and beautiful terminal UI manager for VPN tunneling, protocol deployments, and advanced user administration on Linux servers.</b></p>
   
   <a href="https://github.com/Kabut27/Kabuti-Autoscript/releases">
@@ -71,7 +71,9 @@ Easily spin up entire tunneling infrastructures onto your server without touchin
 * **Smart Filtering & Bandwidth Reset:** Filter accounts by `All`, `Online`, `Active`, `Locked`, or `Expired`, and reset bandwidth limits in one click.
 * **System Health Check & Ops Tools:** Built-in CLI diagnostics (`[22]`), Live Sessions viewer & Kick (`[23]`), Fail2Ban SSH Guard (`[24]`), TCP BBR + FD Tuning (`[25]`), Safe Self-Updater with SHA-256 & Rollback (`[26]`), and Telegram Bot (`[27]`) — plus unauthenticated `/api/health`.
 * **Caddy / Existing-Nginx & 3X-UI Friendly:** Conflict detection prevents HAProxy/Nginx from overwriting an existing Caddy or Nginx setup. Use Protocol Manager `[16]` to generate ready-to-paste Caddyfile / Nginx snippets for Kabuti Proxy, Web Panel, and your own 3X-UI backend, and `[17]` to tune Kabuti Proxy settings & view live `/healthz` stats.
-* **REST API & Full-Control Telegram Admin Bot (`v1.2.0`):** Pure-stdlib bot ([`bot/kabuti_bot.py`](bot/kabuti_bot.py)) with inline `editMessageText` UI, 5-step Create User wizard, paginated/filtered Users browser, per-user control card (renew `+7d/+30d`, reset pass, device limit, BW limit, reset BW, lock/unlock, kick, customer card with Kabuti Proxy payload, 2-step delete confirm), Resellers & Services restart control, quick trial picker, `/bulk`, `/find`, daily expiry digest, auto-backups, and alerts. Authenticated via `Authorization: Bearer kbt_...` (`scrypt`-hashed). See [`docs/API.md`](docs/API.md).
+* **REST API & Full-Control Telegram Admin Bot (`v1.3.0`):** Pure-stdlib bot ([`bot/kabuti_bot.py`](bot/kabuti_bot.py)) with inline `editMessageText` UI, 5-step Create User wizard, paginated/filtered Users browser, Search (`/find`), per-user control card (renew `+7d/+30d`, reset pass, device limit, BW limit, reset BW, reset strikes, lock/unlock, kick, customer card with Kabuti Proxy payload, 2-step delete confirm), Resellers & Services restart control, quick trial picker, `/bulk`, daily expiry digest, auto-backups, and alerts. Authenticated via `Authorization: Bearer kbt_...` (`scrypt`-hashed). See [`docs/API.md`](docs/API.md).
+* **Multi-Server / Multi-Location Node Manager (`[21] → [8]`, Web Panel Settings, `/nodes`):** Register multiple Kabuti VPS nodes using each node's `kbt_...` API key, inspect live online/users/RAM status, and switch your Telegram bot's active target node (`/node <id|local>`) to manage users across all servers from one chat. Remote actions proxy securely through the local panel with audit logging.
+* **Smart Multi-Login Strike System (`[28]`, Web Panel Settings, `/strikes`):** Graduated anti-sharing enforcement with configurable window, temp-lock duration, and ban threshold — Strike 1 kicks excess sessions + logs warning, Strike 2+ temp-locks (auto-unlocks after cooldown), Threshold+ permanently auto-locks with instant Telegram alert.
 
 ### 📊 Advanced Quotas & Network Safety
 * **Strict Bandwidth Limiting:** Assign gigabyte allowances (e.g., 50GB) upon creation. Background services will safely and automatically lock users who exceed their usage.

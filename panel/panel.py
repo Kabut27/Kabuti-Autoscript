@@ -20,7 +20,7 @@ from urllib.parse import urlparse, parse_qs
 from datetime import datetime, timedelta
 
 # --- CONSTANTS ---
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 STARTED_AT = time.time()
 DB_FILE = "/etc/kabuti-autoscript/users.db"
 RESELLERS_DB = "/etc/kabuti-autoscript/resellers.db"
@@ -29,6 +29,10 @@ PANEL_CONF = "/etc/kabuti-autoscript/panel.conf"
 PANEL_HTML = "/etc/kabuti-autoscript/panel/index.html"
 AUDIT_LOG = "/etc/kabuti-autoscript/audit.log"
 PROXY_CONF = "/etc/kabuti-autoscript/kabutiproxy_config.conf"
+NODES_FILE = "/etc/kabuti-autoscript/nodes.json"
+STRIKES_CONF = "/etc/kabuti-autoscript/strikes.conf"
+STRIKE_EVENTS_LOG = "/etc/kabuti-autoscript/strike_events.log"
+NODE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{2,24}$")
 FF_USERS_GROUP = "ffusers"
 PORT = int(os.environ.get("PANEL_PORT", "44380"))
 BIND_HOST = os.environ.get("PANEL_BIND", "").strip()
@@ -548,6 +552,156 @@ def get_proxy_health():
             checks.append({"port": p, "ok": False, "error": str(e)[:120]})
     return {"configured": True, "ports": ports, "checks": checks}
 
+# --- MULTI-NODE REGISTRY ---
+def load_nodes():
+    if not os.path.exists(NODES_FILE):
+        return []
+    try:
+        with open(NODES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+def save_nodes(nodes):
+    os.makedirs(os.path.dirname(NODES_FILE), exist_ok=True)
+    with open(NODES_FILE, "w", encoding="utf-8") as f:
+        json.dump(nodes, f, indent=2)
+    _chmod_private(NODES_FILE)
+
+def sanitize_node(n):
+    return {
+        "id": n.get("id", ""),
+        "name": n.get("name", ""),
+        "url": n.get("url", ""),
+        "country": n.get("country", ""),
+        "enabled": bool(n.get("enabled", True)),
+        "has_key": bool(n.get("api_key", "")),
+    }
+
+def remote_node_request(node, method, path, body=None, timeout=8):
+    import urllib.request
+    import urllib.error
+    base = str(node.get("url", "")).rstrip("/")
+    if not (base.startswith("http://") or base.startswith("https://")):
+        return 400, {"error": "Invalid node URL"}
+    if not path.startswith("/api/") or ".." in path or "://" in path or path.startswith("/api/nodes"):
+        return 400, {"error": "Disallowed remote API path"}
+    headers = {"Authorization": f"Bearer {node.get('api_key', '')}"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8")
+            return r.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="ignore")
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, {"error": raw or str(e)}
+    except Exception as e:
+        return 502, {"error": str(e)[:160]}
+
+def check_node_status(node):
+    info = sanitize_node(node)
+    code, dash = remote_node_request(node, "GET", "/api/dashboard", timeout=4)
+    if code == 200:
+        info.update({
+            "online": True,
+            "version": dash.get("version", ""),
+            "user_count": dash.get("user_count", 0),
+            "online_sessions": dash.get("online_sessions", 0),
+            "ram_percent": dash.get("ram_percent", 0),
+            "disk_percent": dash.get("disk_percent", 0),
+            "cpu_load_1m": dash.get("cpu_load_1m", 0),
+            "server_ip": dash.get("server_ip", ""),
+            "domain": dash.get("domain", ""),
+        })
+    else:
+        info.update({"online": False, "error": dash.get("error", f"HTTP {code}")})
+    return info
+
+# --- STRIKE SYSTEM ---
+def get_strike_config():
+    cfg = {
+        "STRIKE_ENABLED": "1",
+        "STRIKE_WINDOW_MIN": "60",
+        "STRIKE_TEMP_LOCK_MIN": "15",
+        "STRIKE_BAN_THRESHOLD": "3",
+    }
+    if os.path.exists(STRIKES_CONF):
+        try:
+            with open(STRIKES_CONF, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if k in cfg:
+                        cfg[k] = v
+        except Exception:
+            pass
+    return {
+        "enabled": cfg["STRIKE_ENABLED"] in ("1", "true", "yes", "on"),
+        "window_min": max(5, min(1440, int(cfg["STRIKE_WINDOW_MIN"] or 60))),
+        "temp_lock_min": max(1, min(1440, int(cfg["STRIKE_TEMP_LOCK_MIN"] or 15))),
+        "ban_threshold": max(2, min(20, int(cfg["STRIKE_BAN_THRESHOLD"] or 3))),
+    }
+
+def save_strike_config(enabled, window_min, temp_lock_min, ban_threshold):
+    os.makedirs(os.path.dirname(STRIKES_CONF), exist_ok=True)
+    with open(STRIKES_CONF, "w", encoding="utf-8") as f:
+        f.write(f'STRIKE_ENABLED="{"1" if enabled else "0"}"\n')
+        f.write(f'STRIKE_WINDOW_MIN="{int(window_min)}"\n')
+        f.write(f'STRIKE_TEMP_LOCK_MIN="{int(temp_lock_min)}"\n')
+        f.write(f'STRIKE_BAN_THRESHOLD="{int(ban_threshold)}"\n')
+    _chmod_private(STRIKES_CONF)
+
+def get_user_strike_state(username, window_min=60):
+    now = int(time.time())
+    cutoff = now - (window_min * 60)
+    strikes = 0
+    sfile = os.path.join(BW_DIR, f"{username}.strikes")
+    if os.path.exists(sfile):
+        try:
+            with open(sfile, "r", encoding="utf-8") as f:
+                for line in f:
+                    tok = line.strip()
+                    if tok.isdigit() and int(tok) >= cutoff:
+                        strikes += 1
+        except Exception:
+            pass
+    strike_until = read_file_int(os.path.join(BW_DIR, f"{username}.strike_until"), 0)
+    if strike_until <= now:
+        strike_until = 0
+    strike_banned = os.path.exists(os.path.join(BW_DIR, f"{username}.strike_banned"))
+    return {"strikes": strikes, "strike_until": strike_until, "strike_banned": strike_banned}
+
+def read_strike_events(limit=50):
+    if not os.path.exists(STRIKE_EVENTS_LOG):
+        return []
+    try:
+        with open(STRIKE_EVENTS_LOG, "r", encoding="utf-8") as f:
+            lines = f.readlines()[-limit:]
+        events = []
+        for line in reversed(lines):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except Exception:
+                continue
+        return events
+    except Exception:
+        return []
+
 def write_panel_creds(user, pass_plain=None, secret=None, panel_name=None, panel_logo=None):
     creds = get_panel_creds()
     creds["PANEL_USER"] = user
@@ -768,6 +922,34 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 if not self._require_admin(session):
                     return
                 self.send_json(200, get_proxy_health())
+            elif api_path == "/api/nodes":
+                if not self._require_admin(session):
+                    return
+                qs = parse_qs(parsed_path.query)
+                do_check = qs.get("check", ["0"])[0] == "1"
+                nodes = load_nodes()
+                out = [check_node_status(n) for n in nodes] if do_check else [sanitize_node(n) for n in nodes]
+                self.send_json(200, {"nodes": out})
+            elif api_path.startswith("/api/nodes/") and api_path.endswith("/status"):
+                if not self._require_admin(session):
+                    return
+                parts = api_path.split("/")
+                nid = parts[3] if len(parts) >= 5 else ""
+                node = next((n for n in load_nodes() if n.get("id") == nid), None)
+                if not node:
+                    return self.send_json(404, {"error": "Node not found"})
+                self.send_json(200, check_node_status(node))
+            elif api_path == "/api/strikes":
+                if not self._require_admin(session):
+                    return
+                scfg = get_strike_config()
+                offenders = []
+                for u in read_db():
+                    un = u["username"]
+                    st = get_user_strike_state(un, scfg["window_min"])
+                    if st["strikes"] > 0 or st["strike_until"] > 0 or st["strike_banned"]:
+                        offenders.append({"username": un, **st})
+                self.send_json(200, {"config": scfg, "offenders": offenders, "events": read_strike_events(50)})
             elif api_path == "/api/protocols":
                 if not self._require_admin(session):
                     return
@@ -856,6 +1038,22 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             if len(parts) < 5 or not parts[3]:
                 return self.send_json(400, {"error": "Invalid user path"})
             self.handle_user_action(parts[3], "kick", body=body, session=session)
+        elif path.startswith("/api/users/") and path.endswith("/reset-strikes"):
+            parts = path.split("/")
+            if len(parts) < 5 or not parts[3]:
+                return self.send_json(400, {"error": "Invalid user path"})
+            self.handle_user_action(parts[3], "reset-strikes", session=session)
+        elif path == "/api/nodes":
+            if not self._require_admin(session):
+                return
+            self.handle_post_node(body, session)
+        elif path.startswith("/api/nodes/") and path.endswith("/action"):
+            if not self._require_admin(session):
+                return
+            parts = path.split("/")
+            if len(parts) < 5 or not parts[3]:
+                return self.send_json(400, {"error": "Invalid node path"})
+            self.handle_node_action(parts[3], body, session)
         elif path == "/api/settings/api-key":
             if not self._require_admin(session):
                 return
@@ -919,6 +1117,19 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             if not self._require_admin(session):
                 return
             self.handle_put_settings(body, session)
+        elif path == "/api/strikes/config":
+            if not self._require_admin(session):
+                return
+            try:
+                enabled = bool(body.get("enabled", True))
+                win = max(5, min(1440, int(body.get("window_min", 60))))
+                tlock = max(1, min(1440, int(body.get("temp_lock_min", 15))))
+                thresh = max(2, min(20, int(body.get("ban_threshold", 3))))
+                save_strike_config(enabled, win, tlock, thresh)
+                log_audit(session.get("username", ""), "strikes_config_update", detail=f"en={enabled},win={win},lock={tlock},ban={thresh}", ip=self._client_ip())
+                self.send_json(200, {"success": True, "config": get_strike_config()})
+            except Exception as e:
+                self.send_json(400, {"error": str(e)})
         elif path.startswith("/api/resellers/"):
             if not self._require_admin(session):
                 return
@@ -946,6 +1157,20 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             qs = parse_qs(urlparse(self.path).query)
             delete_users = qs.get("delete_users", ["0"])[0] == "1"
             self.handle_delete_reseller(parts[3], delete_users)
+        elif path.startswith("/api/nodes/"):
+            if not self._require_admin(session):
+                return
+            parts = path.split("/")
+            if len(parts) < 4 or not parts[3]:
+                return self.send_json(400, {"error": "Invalid node path"})
+            nid = parts[3]
+            nodes = load_nodes()
+            new_nodes = [n for n in nodes if n.get("id") != nid]
+            if len(new_nodes) == len(nodes):
+                return self.send_json(404, {"error": "Node not found"})
+            save_nodes(new_nodes)
+            log_audit(session.get("username", ""), "node_delete", target=nid, ip=self._client_ip())
+            self.send_json(200, {"success": True})
         elif path.startswith("/api/users/"):
             parts = path.split("/")
             if len(parts) < 4 or not parts[3]:
@@ -1253,6 +1478,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 pass
             
             online_count = len(online_pids.get(un, set()))
+            st_info = get_user_strike_state(un, get_strike_config()["window_min"])
             
             u_ext = dict(u)
             u_ext["total_used_bytes"] = total_bw
@@ -1262,6 +1488,9 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             u_ext["is_online"] = online_count > 0
             u_ext["online_sessions"] = online_count
             u_ext["exists_on_system"] = exists_on_system
+            u_ext["strikes"] = st_info["strikes"]
+            u_ext["strike_until"] = st_info["strike_until"]
+            u_ext["strike_banned"] = st_info["strike_banned"]
             
             result.append(u_ext)
             
@@ -1562,7 +1791,19 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             run_cmd(["usermod", "-U", username])
             _safe_remove(os.path.join(BW_DIR, f"{username}.conn_locked"))
             _safe_remove(os.path.join(BW_DIR, f"{username}.daily_locked"))
+            _safe_remove(os.path.join(BW_DIR, f"{username}.strike_until"))
+            _safe_remove(os.path.join(BW_DIR, f"{username}.strike_banned"))
             log_audit(session.get("username", ""), "user_unlock", target=username, ip=self._client_ip())
+            self.send_json(200, {"success": True})
+
+        elif action == "reset-strikes":
+            _safe_remove(os.path.join(BW_DIR, f"{username}.strikes"))
+            _safe_remove(os.path.join(BW_DIR, f"{username}.strike_until"))
+            _safe_remove(os.path.join(BW_DIR, f"{username}.strike_banned"))
+            bw_locked = os.path.exists(os.path.join(BW_DIR, f"{username}.conn_locked")) or os.path.exists(os.path.join(BW_DIR, f"{username}.daily_locked"))
+            if not bw_locked:
+                run_cmd(["usermod", "-U", username], ignore_errors=True)
+            log_audit(session.get("username", ""), "user_reset_strikes", target=username, ip=self._client_ip())
             self.send_json(200, {"success": True})
             
         elif action == "renew":
@@ -1630,6 +1871,44 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             
         else:
             self.send_json(400, {"error": "Unknown action"})
+
+    def handle_post_node(self, body, session=None):
+        nid = str(body.get("id", "")).strip()
+        name = str(body.get("name", "")).strip()
+        url = str(body.get("url", "")).strip().rstrip("/")
+        api_key = str(body.get("api_key", "")).strip()
+        country = str(body.get("country", "")).strip().upper()[:8]
+        if nid.lower() == "local" or not NODE_ID_RE.match(nid):
+            return self.send_json(400, {"error": "Invalid node ID (2-24 chars, alphanumeric/_/-, not 'local')"})
+        if not name:
+            return self.send_json(400, {"error": "Node name is required"})
+        if not (url.startswith("http://") or url.startswith("https://")):
+            return self.send_json(400, {"error": "Node URL must start with http:// or https://"})
+        if not api_key:
+            return self.send_json(400, {"error": "Node API key is required"})
+        nodes = load_nodes()
+        if any(n.get("id") == nid for n in nodes):
+            return self.send_json(400, {"error": "Node ID already exists"})
+        node = {"id": nid, "name": name[:40], "url": url, "api_key": api_key, "country": country, "enabled": True}
+        nodes.append(node)
+        save_nodes(nodes)
+        if session:
+            log_audit(session.get("username", ""), "node_add", target=nid, detail=f"url={url}", ip=self._client_ip())
+        self.send_json(200, {"success": True, "node": sanitize_node(node)})
+
+    def handle_node_action(self, nid, body, session=None):
+        node = next((n for n in load_nodes() if n.get("id") == nid), None)
+        if not node:
+            return self.send_json(404, {"error": "Node not found"})
+        method = str(body.get("method", "GET")).upper()
+        path = str(body.get("path", ""))
+        payload = body.get("body", None)
+        if method not in ("GET", "POST", "PUT", "DELETE"):
+            return self.send_json(400, {"error": "Invalid HTTP method"})
+        code, resp = remote_node_request(node, method, path, body=payload)
+        if session and method != "GET":
+            log_audit(session.get("username", ""), "node_action", target=nid, detail=f"{method} {path} rc={code}", ip=self._client_ip())
+        self.send_json(code if 100 <= code <= 599 else 502, resp)
 
     def handle_get_protocols(self):
         self.send_json(200, self.get_protocols_status())

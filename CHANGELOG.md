@@ -2,6 +2,11 @@
 
 All notable changes to **Kabuti Autoscript** are documented in this file.
 
+## [1.3.0] - 2026-12-24
+### Added
+- **Multi-Server / Multi-Location Node Manager:** Register and manage multiple Kabuti VPS nodes from one Web Panel (`Settings → Remote Nodes`), CLI (`[21] → [8]`), and Telegram Bot (`🌐 Nodes`, `/nodes`, `/node <id|local>`, `/addnode`, `/delnode`). Adds `GET/POST /api/nodes`, `GET /api/nodes/{id}/status`, `POST /api/nodes/{id}/action` (audited proxy blocking traversal/recursion), and `DELETE /api/nodes/{id}`. Remote API keys are never exposed in responses.
+- **Smart Multi-Login Strike System:** Upgraded limiter (`2026-12-24.1`) with graduated anti-sharing rules (`STRIKE_ENABLED`, `STRIKE_WINDOW_MIN`, `STRIKE_TEMP_LOCK_MIN`, `STRIKE_BAN_THRESHOLD`): Strike 1 kicks excess sessions and logs a warning, Strike 2+ temp-locks and auto-unlocks after cooldown (without overriding BW locks or permanent bans), and Threshold+ permanently auto-locks. Added CLI `[28] Multi-Login Strikes`, Web Panel rules/offenders/events card and `Reset Strikes` actions, `/api/strikes`, `PUT /api/strikes/config`, `POST /api/users/{username}/reset-strikes`, Telegram `/strikes` view, and near-instant `temp_lock`/`auto_lock` alerts.
+
 ## [1.2.0] - 2026-12-24
 ### Added
 - **Editable Web Panel Port:** Choose custom port on install (`[21] → [1]`) or edit it anytime in `[21] → [4] Change Credentials / Port`. Syncs `PANEL_PORT` across `panel.conf`, `kabuti-autoscript-panel.service`, firewall, and `telegram.conf` (`PANEL_URL`), and exposes `panel_port` in `GET /api/settings` & Settings UI.

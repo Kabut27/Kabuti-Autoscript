@@ -1,6 +1,6 @@
 #!/bin/bash
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
-APP_VERSION="1.2.0"
+APP_VERSION="1.3.0"
 
 case "${1:-}" in
     --version|-v)
@@ -98,6 +98,9 @@ BOT_SERVICE_FILE="/etc/systemd/system/kabuti-autoscript-bot.service"
 FAIL2BAN_JAIL_FILE="/etc/fail2ban/jail.d/kabuti-autoscript.local"
 SYSCTL_BBR_FILE="/etc/sysctl.d/99-kabuti-bbr.conf"
 LIMITS_CONF_FILE="/etc/security/limits.d/99-kabuti-autoscript.conf"
+NODES_JSON_FILE="$DB_DIR/nodes.json"
+STRIKES_CONF_FILE="$DB_DIR/strikes.conf"
+STRIKE_EVENTS_LOG="$DB_DIR/strike_events.log"
 
 # --- ZiVPN Variables ---
 ZIVPN_DIR="/etc/zivpn"
@@ -701,16 +704,31 @@ setup_limiter_service() {
     # Combined limiter + bandwidth monitoring
     cat > "$LIMITER_SCRIPT" << 'EOF'
 #!/bin/bash
-# Kabuti Autoscript limiter version 2026-07-23.8
+# Kabuti Autoscript limiter version 2026-12-24.1
 DB_FILE="/etc/kabuti-autoscript/users.db"
 BW_DIR="/etc/kabuti-autoscript/bandwidth"
 PID_DIR="$BW_DIR/pidtrack"
 BANNER_DIR="/etc/kabuti-autoscript/banners"
+STRIKES_CONF="/etc/kabuti-autoscript/strikes.conf"
+STRIKE_EVENTS_LOG="/etc/kabuti-autoscript/strike_events.log"
 SCAN_INTERVAL=10
 CONN_LOCK_DURATION=60
 
 mkdir -p "$BW_DIR" "$PID_DIR"
 shopt -s nullglob
+
+log_strike_event() {
+    local u="$1" action="$2" count="$3" thresh="$4" detail="$5"
+    local ts
+    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    printf '{"ts":"%s","user":"%s","action":"%s","strikes":%d,"threshold":%d,"detail":"%s"}\n' \
+        "$ts" "$u" "$action" "$count" "$thresh" "$detail" >> "$STRIKE_EVENTS_LOG"
+    chmod 600 "$STRIKE_EVENTS_LOG" 2>/dev/null || true
+    if [[ -f "$STRIKE_EVENTS_LOG" ]] && (( $(wc -l < "$STRIKE_EVENTS_LOG") > 500 )); then
+        tail -n 250 "$STRIKE_EVENTS_LOG" > "${STRIKE_EVENTS_LOG}.tmp" && mv "${STRIKE_EVENTS_LOG}.tmp" "$STRIKE_EVENTS_LOG"
+        chmod 600 "$STRIKE_EVENTS_LOG" 2>/dev/null || true
+    fi
+}
 
 write_banner_if_changed() {
     local user="$1"
@@ -856,6 +874,19 @@ while true; do
             user_locked=true
         fi
 
+        # Auto-unlock expired temporary strike locks (never overrides permanent bans/BW locks)
+        strike_until_file="$BW_DIR/${user}.strike_until"
+        if [[ -f "$strike_until_file" && ! -f "$BW_DIR/${user}.strike_banned" && ! -f "$BW_DIR/${user}.conn_locked" && ! -f "$BW_DIR/${user}.daily_locked" ]]; then
+            read -r s_until < "$strike_until_file"
+            if [[ "$s_until" =~ ^[0-9]+$ ]] && (( current_ts >= s_until )); then
+                rm -f "$strike_until_file"
+                usermod -U "$user" &>/dev/null
+                unset locked_users["$user"]
+                user_locked=false
+                log_strike_event "$user" "auto_unlock" 0 0 "temp_lock_expired"
+            fi
+        fi
+
         expiry_ts=0
         if [[ "$expiry" != "Never" && -n "$expiry" && "$expiry" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
             expiry_ts=$(date -d "$expiry" +%s 2>/dev/null || echo 0)
@@ -887,6 +918,50 @@ while true; do
                 unset unique_pids["${sorted_pids[$i]}"]
             done
             online_count=${#unique_pids[@]}
+
+            # Smart Multi-Login Strike System (with 30s per-user cooldown)
+            STRIKE_ENABLED=1; STRIKE_WINDOW_MIN=60; STRIKE_TEMP_LOCK_MIN=15; STRIKE_BAN_THRESHOLD=3
+            if [[ -f "$STRIKES_CONF" ]]; then
+                # shellcheck disable=SC1090
+                source "$STRIKES_CONF"
+            fi
+            if [[ "$STRIKE_ENABLED" == "1" || "$STRIKE_ENABLED" == "true" ]]; then
+                strike_file="$BW_DIR/${user}.strikes"
+                cutoff=$((current_ts - STRIKE_WINDOW_MIN * 60))
+                last_strike=0
+                kept_strikes=()
+                if [[ -f "$strike_file" ]]; then
+                    while read -r st_ts; do
+                        if [[ "$st_ts" =~ ^[0-9]+$ ]] && (( st_ts >= cutoff )); then
+                            kept_strikes+=("$st_ts")
+                            (( st_ts > last_strike )) && last_strike=$st_ts
+                        fi
+                    done < "$strike_file"
+                fi
+                if (( current_ts - last_strike >= 30 )); then
+                    kept_strikes+=("$current_ts")
+                    printf "%s\n" "${kept_strikes[@]}" > "$strike_file"
+                    s_count=${#kept_strikes[@]}
+                    if (( s_count >= STRIKE_BAN_THRESHOLD )); then
+                        usermod -L "$user" &>/dev/null
+                        killall -u "$user" -9 &>/dev/null
+                        touch "$BW_DIR/${user}.strike_banned"
+                        rm -f "$BW_DIR/${user}.strike_until"
+                        locked_users["$user"]=1
+                        online_count=0
+                        log_strike_event "$user" "auto_lock" "$s_count" "$STRIKE_BAN_THRESHOLD" "perm_lock_multi_login"
+                    elif (( s_count >= 2 )); then
+                        usermod -L "$user" &>/dev/null
+                        killall -u "$user" -9 &>/dev/null
+                        echo "$((current_ts + STRIKE_TEMP_LOCK_MIN * 60))" > "$BW_DIR/${user}.strike_until"
+                        locked_users["$user"]=1
+                        online_count=0
+                        log_strike_event "$user" "temp_lock" "$s_count" "$STRIKE_BAN_THRESHOLD" "temp_lock_${STRIKE_TEMP_LOCK_MIN}m"
+                    else
+                        log_strike_event "$user" "warn_kick" "$s_count" "$STRIKE_BAN_THRESHOLD" "excess_session_kicked"
+                    fi
+                fi
+            fi
         fi
 
         if $dynamic_banners_enabled; then
@@ -1087,7 +1162,7 @@ EOF
 }
 
 sync_runtime_components_if_needed() {
-    local limiter_marker="# Kabuti Autoscript limiter version 2026-07-23.8"
+    local limiter_marker="# Kabuti Autoscript limiter version 2026-12-24.1"
     cleanup_legacy_bandwidth_runtime
     setup_trial_cleanup_script >/dev/null 2>&1
     if [[ ! -f "$LIMITER_SCRIPT" ]] || ! grep -Fqx "$limiter_marker" "$LIMITER_SCRIPT" 2>/dev/null; then
@@ -4742,6 +4817,7 @@ web_panel_menu() {
         printf "  ${C_GREEN}[ 5]${C_RESET} %-35s\n" "🔃 Restart Panel Service"
         printf "  ${C_GREEN}[ 6]${C_RESET} %-35s\n" "🔐 Generate / Rotate REST API Key"
         printf "  ${C_GREEN}[ 7]${C_RESET} %-35s\n" "🛡️  Toggle Localhost Bind (127.0.0.1)"
+        printf "  ${C_GREEN}[ 8]${C_RESET} %-35s\n" "🌍 Remote Nodes (Multi-VPS)"
         echo -e "\n  ${C_RED}[ 0]${C_RESET} ↩️  Back to Main Menu"
         echo
         
@@ -4768,6 +4844,7 @@ web_panel_menu() {
                 ;;
             6) generate_panel_api_key_cli; press_enter ;;
             7) toggle_panel_bind_localhost; press_enter ;;
+            8) multi_node_menu; press_enter ;;
             0) return ;;
             *) invalid_option ;;
         esac
@@ -6208,6 +6285,168 @@ for aid in cfg.get("ADMIN_IDS", "").replace(" ", "").split(","):
     done
 }
 
+multi_node_menu() {
+    while true; do
+        clear; show_banner
+        echo -e "${C_BOLD}${C_PURPLE}--- Multi-Server Node Manager ---${C_RESET}\n"
+        python3 - <<'PYEOF'
+import json, os, urllib.request
+path = "/etc/kabuti-autoscript/nodes.json"
+nodes = []
+if os.path.exists(path):
+    try:
+        nodes = json.load(open(path))
+    except Exception:
+        nodes = []
+if not nodes:
+    print("  No remote nodes configured yet.")
+else:
+    for n in nodes:
+        st = "OFFLINE"
+        extra = ""
+        try:
+            req = urllib.request.Request(n["url"].rstrip("/") + "/api/dashboard", headers={"Authorization": "Bearer " + n.get("api_key", "")})
+            with urllib.request.urlopen(req, timeout=3) as r:
+                d = json.loads(r.read().decode())
+                st = "ONLINE"
+                extra = f"users={d.get('user_count',0)} live={d.get('online_sessions',0)} ram={d.get('ram_percent',0)}%"
+        except Exception:
+            pass
+        print(f"  [{n['id']}] {n['name']} ({n.get('country','')}) — {n['url']} [{st}] {extra}")
+PYEOF
+        echo
+        printf "  ${C_GREEN}[ 1]${C_RESET} Add Remote Node\n"
+        printf "  ${C_RED}[ 2]${C_RESET} Remove Remote Node\n"
+        printf "  ${C_WARN}[ 0]${C_RESET} Return\n\n"
+        read -r -p "Choice: " n_choice
+        case "$n_choice" in
+            1)
+                read -r -p "Node ID (e.g. de1): " nid
+                read -r -p "Display Name (e.g. Germany-1): " nname
+                read -r -p "Country Code (e.g. DE): " ncc
+                read -r -p "Panel URL (e.g. http://1.2.3.4:44380): " nurl
+                read -r -p "Panel API Key (kbt_...): " nkey
+                python3 - "$nid" "$nname" "$ncc" "$nurl" "$nkey" <<'PYEOF'
+import json, os, re, sys
+nid, name, cc, url, key = [a.strip() for a in sys.argv[1:6]]
+url = url.rstrip("/")
+if nid.lower() == "local" or not re.match(r"^[a-zA-Z0-9_-]{2,24}$", nid):
+    print("Error: invalid node ID"); sys.exit(1)
+if not name or not key or not (url.startswith("http://") or url.startswith("https://")):
+    print("Error: name, http(s) URL, and API key required"); sys.exit(1)
+path = "/etc/kabuti-autoscript/nodes.json"
+nodes = json.load(open(path)) if os.path.exists(path) else []
+if any(n.get("id") == nid for n in nodes):
+    print("Error: node ID already exists"); sys.exit(1)
+nodes.append({"id": nid, "name": name[:40], "url": url, "api_key": key, "country": cc.upper()[:8], "enabled": True})
+os.makedirs(os.path.dirname(path), exist_ok=True)
+json.dump(nodes, open(path, "w"), indent=2)
+os.chmod(path, 0o600)
+print(f"Added node [{nid}] {name}")
+PYEOF
+                press_enter
+                ;;
+            2)
+                read -r -p "Node ID to remove: " del_id
+                python3 - "$del_id" <<'PYEOF'
+import json, os, sys
+target = sys.argv[1].strip()
+path = "/etc/kabuti-autoscript/nodes.json"
+if not os.path.exists(path):
+    print("No nodes configured."); sys.exit(0)
+nodes = json.load(open(path))
+new_nodes = [n for n in nodes if n.get("id") != target]
+if len(new_nodes) == len(nodes):
+    print("Node not found.")
+else:
+    json.dump(new_nodes, open(path, "w"), indent=2)
+    os.chmod(path, 0o600)
+    print(f"Removed node [{target}]")
+PYEOF
+                press_enter
+                ;;
+            0) return ;;
+            *) invalid_option ;;
+        esac
+    done
+}
+
+strike_system_menu() {
+    while true; do
+        clear; show_banner
+        local STRIKE_ENABLED=1 STRIKE_WINDOW_MIN=60 STRIKE_TEMP_LOCK_MIN=15 STRIKE_BAN_THRESHOLD=3
+        if [[ -f "$STRIKES_CONF_FILE" ]]; then
+            # shellcheck disable=SC1090
+            source "$STRIKES_CONF_FILE"
+        fi
+        echo -e "${C_BOLD}${C_PURPLE}--- Smart Multi-Login Strike System ---${C_RESET}\n"
+        echo -e "  Enabled:          ${C_YELLOW}${STRIKE_ENABLED}${C_RESET}"
+        echo -e "  Window (min):     ${C_CYAN}${STRIKE_WINDOW_MIN}${C_RESET}"
+        echo -e "  Temp Lock (min):  ${C_CYAN}${STRIKE_TEMP_LOCK_MIN}${C_RESET} (Strike 2)"
+        echo -e "  Auto-Lock At:     ${C_RED}${STRIKE_BAN_THRESHOLD} strikes${C_RESET}\n"
+        echo -e "  ${C_DIM}Recent strike events:${C_RESET}"
+        if [[ -s "$STRIKE_EVENTS_LOG" ]]; then
+            tail -n 6 "$STRIKE_EVENTS_LOG"
+        else
+            echo -e "  ${C_DIM}(none)${C_RESET}"
+        fi
+        echo
+        printf "  ${C_GREEN}[ 1]${C_RESET} Toggle Enable / Disable\n"
+        printf "  ${C_GREEN}[ 2]${C_RESET} Edit Thresholds\n"
+        printf "  ${C_GREEN}[ 3]${C_RESET} Reset Strikes & Unlock User\n"
+        printf "  ${C_WARN}[ 0]${C_RESET} Return\n\n"
+        read -r -p "Choice: " s_choice
+        case "$s_choice" in
+            1)
+                [[ "$STRIKE_ENABLED" == "1" ]] && STRIKE_ENABLED="0" || STRIKE_ENABLED="1"
+                cat > "$STRIKES_CONF_FILE" <<EOF
+STRIKE_ENABLED="$STRIKE_ENABLED"
+STRIKE_WINDOW_MIN="$STRIKE_WINDOW_MIN"
+STRIKE_TEMP_LOCK_MIN="$STRIKE_TEMP_LOCK_MIN"
+STRIKE_BAN_THRESHOLD="$STRIKE_BAN_THRESHOLD"
+EOF
+                chmod 600 "$STRIKES_CONF_FILE"
+                echo -e "${C_GREEN}Strike system enabled=${STRIKE_ENABLED}.${C_RESET}"
+                press_enter
+                ;;
+            2)
+                read -r -p "Window minutes (5-1440) [$STRIKE_WINDOW_MIN]: " nw
+                read -r -p "Temp-lock minutes on Strike 2+ (1-1440) [$STRIKE_TEMP_LOCK_MIN]: " nt
+                read -r -p "Auto-lock threshold (2-20) [$STRIKE_BAN_THRESHOLD]: " nb
+                nw="${nw:-$STRIKE_WINDOW_MIN}"; nt="${nt:-$STRIKE_TEMP_LOCK_MIN}"; nb="${nb:-$STRIKE_BAN_THRESHOLD}"
+                if [[ ! "$nw" =~ ^[0-9]+$ || ! "$nt" =~ ^[0-9]+$ || ! "$nb" =~ ^[0-9]+$ ]] || (( nw < 5 || nw > 1440 || nt < 1 || nt > 1440 || nb < 2 || nb > 20 )); then
+                    echo -e "${C_RED}Invalid numeric range. Changes not saved.${C_RESET}"
+                    press_enter
+                    continue
+                fi
+                STRIKE_WINDOW_MIN="$nw"; STRIKE_TEMP_LOCK_MIN="$nt"; STRIKE_BAN_THRESHOLD="$nb"
+                cat > "$STRIKES_CONF_FILE" <<EOF
+STRIKE_ENABLED="$STRIKE_ENABLED"
+STRIKE_WINDOW_MIN="$STRIKE_WINDOW_MIN"
+STRIKE_TEMP_LOCK_MIN="$STRIKE_TEMP_LOCK_MIN"
+STRIKE_BAN_THRESHOLD="$STRIKE_BAN_THRESHOLD"
+EOF
+                chmod 600 "$STRIKES_CONF_FILE"
+                echo -e "${C_GREEN}Updated strike settings.${C_RESET}"
+                press_enter
+                ;;
+            3)
+                read -r -p "Username to reset strikes: " rs_u
+                if [[ -n "$rs_u" ]] && db_has_user "$rs_u"; then
+                    rm -f "$BANDWIDTH_DIR/${rs_u}.strikes" "$BANDWIDTH_DIR/${rs_u}.strike_until" "$BANDWIDTH_DIR/${rs_u}.strike_banned"
+                    usermod -U "$rs_u" &>/dev/null || true
+                    echo -e "${C_GREEN}Strikes cleared & '$rs_u' unlocked.${C_RESET}"
+                else
+                    echo -e "${C_RED}User not found.${C_RESET}"
+                fi
+                press_enter
+                ;;
+            0) return ;;
+            *) invalid_option ;;
+        esac
+    done
+}
+
 main_menu() {
     while true; do
         export UNINSTALL_MODE="interactive"
@@ -6230,6 +6469,7 @@ main_menu() {
         _ui_pair "21" "Web Control Panel" "22" "Health Check"
         _ui_pair "24" "Fail2Ban Guard" "25" "TCP BBR Tuning"
         _ui_pair "26" "Updater / Rollback" "27" "Telegram Bot"
+        _ui_single "28" "Multi-Login Strikes"
         _ui_section "├" "DANGER ZONE" "$C_RED"
         _ui_pair "99" "Uninstall Kabuti" "0" "Exit" "$C_RED" "$C_YELLOW"
         _ui_bot
@@ -6268,6 +6508,7 @@ main_menu() {
             25) network_tuning_menu; press_enter ;;
             26) safe_updater_menu; press_enter ;;
             27) telegram_bot_menu ;;
+            28) strike_system_menu ;;
             
             99) uninstall_script ;;
             0) exit 0 ;;
