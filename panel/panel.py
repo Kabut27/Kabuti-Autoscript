@@ -758,8 +758,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Referrer-Policy', 'no-referrer')
-        if is_api:
-            self.send_header('Cache-Control', 'no-store')
+        self.send_header('Cache-Control', 'no-store')
 
     def _client_ip(self):
         fwd = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
