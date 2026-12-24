@@ -2890,6 +2890,16 @@ select_edge_certificate() {
 write_internal_nginx_config() {
     local server_name="$1"
     [[ -z "$server_name" ]] && server_name="_"
+    local kp_port="8080"
+    if [ -f "$KABUTIPROXY_CONFIG_FILE" ]; then
+        local cfg_ports
+        cfg_ports=$(grep -E '^PORTS=' "$KABUTIPROXY_CONFIG_FILE" 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d "\"'")
+        local first_p
+        first_p=$(echo "$cfg_ports" | tr ',' ' ' | awk '{print $1}')
+        if [[ "$first_p" =~ ^[0-9]+$ ]] && (( first_p >= 1 && first_p <= 65535 )); then
+            kp_port="$first_p"
+        fi
+    fi
     mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
     cat > "$NGINX_CONFIG_FILE" <<EOF
 server {
@@ -2926,13 +2936,14 @@ server {
 
     location / {
         proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_http_version 1.1;
         proxy_socket_keepalive on;
         tcp_nodelay on;
         tcp_nopush off;
-        proxy_pass http://127.0.0.1:8080;
+        proxy_pass http://127.0.0.1:${kp_port};
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
         proxy_set_header Host \$host;
@@ -6131,6 +6142,20 @@ safe_updater_menu() {
                     echo -e "${C_GREEN}✅ Telegram Bot updated & restarted.${C_RESET}"
                 fi
             fi
+            if [ -f "$KABUTIPROXY_BINARY" ]; then
+                local arch kp_bin=""
+                arch=$(uname -m)
+                [[ "$arch" == "x86_64" ]] && kp_bin="kabutiproxy-amd64"
+                [[ "$arch" == "aarch64" || "$arch" == "arm64" ]] && kp_bin="kabutiproxy-arm64"
+                if [ -n "$kp_bin" ] && curl -fsSL "$REPO_RAW_BASE/$kp_bin" -o "$tmpd/$kp_bin" \
+                   && [ -s "$tmpd/$kp_bin" ] \
+                   && [ "$(od -An -tx1 -N4 "$tmpd/$kp_bin" 2>/dev/null | tr -d ' \n')" = "7f454c46" ]; then
+                    cp -f "$KABUTIPROXY_BINARY" "${KABUTIPROXY_BINARY}.bak" 2>/dev/null || true
+                    install -m 0755 "$tmpd/$kp_bin" "$KABUTIPROXY_BINARY"
+                    systemctl restart kabutiproxy &>/dev/null || true
+                    echo -e "${C_GREEN}✅ Kabuti Proxy ($kp_bin) updated & restarted.${C_RESET}"
+                fi
+            fi
             rm -rf "$tmpd"
             echo -e "${C_GREEN}✅ Update complete! Type 'menu' to launch the new version.${C_RESET}"
             ;;
@@ -6148,6 +6173,16 @@ safe_updater_menu() {
                 [ -f "${PANEL_HTML_FILE}.bak" ] && install -m 0644 "${PANEL_HTML_FILE}.bak" "$PANEL_HTML_FILE"
                 systemctl restart kabuti-autoscript-panel &>/dev/null || true
                 echo -e "${C_GREEN}✅ Rolled back Web Panel.${C_RESET}"
+            fi
+            if [ -f "${BOT_SCRIPT}.bak" ]; then
+                install -m 0755 "${BOT_SCRIPT}.bak" "$BOT_SCRIPT"
+                systemctl restart kabuti-autoscript-bot &>/dev/null || true
+                echo -e "${C_GREEN}✅ Rolled back Telegram Bot.${C_RESET}"
+            fi
+            if [ -f "${KABUTIPROXY_BINARY}.bak" ]; then
+                install -m 0755 "${KABUTIPROXY_BINARY}.bak" "$KABUTIPROXY_BINARY"
+                systemctl restart kabutiproxy &>/dev/null || true
+                echo -e "${C_GREEN}✅ Rolled back Kabuti Proxy.${C_RESET}"
             fi
             ;;
         *) return ;;

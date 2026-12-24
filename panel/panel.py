@@ -45,9 +45,11 @@ ALLOWED_SERVICES = set()
 # --- GLOBAL STATE ---
 SESSION_FILE = "/etc/kabuti-autoscript/sessions.json"
 sessions = {}  # token -> {"username": str, "role": "admin"|"reseller", "created_at": float}
+sessions_lock = threading.Lock()
 login_attempts = {}  # ip -> [timestamp, ...]
 login_lock = threading.Lock()
 audit_lock = threading.Lock()
+_ip_cache = {"ip": "", "ts": 0.0}
 
 def _chmod_private(path):
     try:
@@ -160,8 +162,10 @@ def load_sessions():
 def save_sessions():
     try:
         os.makedirs(os.path.dirname(SESSION_FILE), exist_ok=True)
-        with open(SESSION_FILE, "w") as f:
+        tmp = SESSION_FILE + ".tmp"
+        with open(tmp, "w") as f:
             json.dump(sessions, f)
+        os.replace(tmp, SESSION_FILE)
         _chmod_private(SESSION_FILE)
     except Exception:
         pass
@@ -230,12 +234,16 @@ def parse_db_line(line):
     parts = line.strip().split(":")
     if len(parts) < 5:
         return None
+    try:
+        bw_gb = float(parts[4])
+    except ValueError:
+        bw_gb = 0.0
     user = {
         "username": parts[0],
         "password": parts[1],
         "expire_date": parts[2],
         "conn_limit": int(parts[3]) if parts[3].isdigit() else 1,
-        "bandwidth_gb": float(parts[4]),
+        "bandwidth_gb": bw_gb,
         "daily_bandwidth_gb": 0.0,
         "account_type": "",
         "owner": "admin"
@@ -313,9 +321,11 @@ def format_reseller_line(r):
 
 def write_resellers(resellers):
     os.makedirs(os.path.dirname(RESELLERS_DB), exist_ok=True)
-    with open(RESELLERS_DB, "w") as f:
+    tmp = RESELLERS_DB + ".tmp"
+    with open(tmp, "w") as f:
         for r in resellers:
             f.write(format_reseller_line(r))
+    os.replace(tmp, RESELLERS_DB)
     _chmod_private(RESELLERS_DB)
 
 def calculate_credit_cost(days):
@@ -454,13 +464,16 @@ def get_panel_creds():
 def _save_panel_creds_dict(creds):
     creds.pop("PANEL_PASS_PLAIN", None)
     os.makedirs(os.path.dirname(PANEL_CONF), exist_ok=True)
-    with open(PANEL_CONF, "w") as f:
+    tmp = PANEL_CONF + ".tmp"
+    with open(tmp, "w") as f:
         for k, v in creds.items():
-            val = str(v)
+            val = str(v).replace("\n", " ").replace("\r", " ")
             if k in ("PANEL_PASS_HASH", "PANEL_API_KEY_HASH"):
                 f.write(f"{k}='{val}'\n")
             else:
-                f.write(f"{k}={val}\n")
+                safe = val.replace("\\", "\\\\").replace('"', '\\"')
+                f.write(f'{k}="{safe}"\n')
+    os.replace(tmp, PANEL_CONF)
     _chmod_private(PANEL_CONF)
 
 def rotate_panel_api_key():
@@ -718,11 +731,12 @@ def write_panel_creds(user, pass_plain=None, secret=None, panel_name=None, panel
 # --- SESSION ---
 def cleanup_sessions():
     now = time.time()
-    expired = [t for t, s in sessions.items() if now - s["created_at"] > 86400]
-    for t in expired:
-        del sessions[t]
-    if expired:
-        save_sessions()
+    with sessions_lock:
+        expired = [t for t, s in sessions.items() if now - s.get("created_at", 0) > 86400]
+        for t in expired:
+            del sessions[t]
+        if expired:
+            save_sessions()
 
 def generate_password(length=8):
     chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -742,11 +756,15 @@ def check_session(headers):
         return None
     cleanup_sessions()
     if "Cookie" in headers:
-        C = cookies.SimpleCookie(headers["Cookie"])
-        if "session" in C:
-            token = C["session"].value
-            if token in sessions:
-                return sessions[token]
+        try:
+            C = cookies.SimpleCookie(headers["Cookie"])
+            if "session" in C:
+                token = C["session"].value
+                with sessions_lock:
+                    if token in sessions:
+                        return dict(sessions[token])
+        except Exception:
+            pass
     return None
 
 # --- HTTP HANDLER ---
@@ -794,14 +812,16 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         return self.rfile.read(length) if length > 0 else b''
 
     def send_json(self, status, data, extra_headers=None):
+        payload = json.dumps(data).encode('utf-8')
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(payload)))
         self._security_headers(is_api=True)
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(json.dumps(data).encode('utf-8'))
+        self.wfile.write(payload)
 
     def _get_session(self):
         """Helper: returns session dict or sends 401 and returns None."""
@@ -970,9 +990,16 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 self.send_json(404, {"error": "Not Found"})
         except Exception as e:
             print(f"Error handling GET {self.path}: {e}", file=sys.stderr)
-            self.send_json(500, {"error": str(e)})
+            self.send_json(500, {"error": str(e) or type(e).__name__})
 
     def do_POST(self):
+        try:
+            self._handle_POST()
+        except Exception as e:
+            print(f"Error handling POST {self.path}: {e}", file=sys.stderr)
+            self.send_json(500, {"error": str(e) or type(e).__name__})
+
+    def _handle_POST(self):
         parsed_path = urlparse(self.path)
         path = self._normalize_api_path(parsed_path.path)
         
@@ -1097,6 +1124,13 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "Not Found"})
 
     def do_PUT(self):
+        try:
+            self._handle_PUT()
+        except Exception as e:
+            print(f"Error handling PUT {self.path}: {e}", file=sys.stderr)
+            self.send_json(500, {"error": str(e) or type(e).__name__})
+
+    def _handle_PUT(self):
         parsed_path = urlparse(self.path)
         path = self._normalize_api_path(parsed_path.path)
         
@@ -1145,6 +1179,13 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "Not Found"})
 
     def do_DELETE(self):
+        try:
+            self._handle_DELETE()
+        except Exception as e:
+            print(f"Error handling DELETE {self.path}: {e}", file=sys.stderr)
+            self.send_json(500, {"error": str(e) or type(e).__name__})
+
+    def _handle_DELETE(self):
         parsed_path = urlparse(self.path)
         path = self._normalize_api_path(parsed_path.path)
         
@@ -1215,8 +1256,9 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             if stored_hash and not stored_hash.startswith("scrypt$"):
                 write_panel_creds(user, pwd)
             token = secrets.token_hex(32)
-            sessions[token] = {"username": user, "role": "admin", "created_at": time.time()}
-            save_sessions()
+            with sessions_lock:
+                sessions[token] = {"username": user, "role": "admin", "created_at": time.time()}
+                save_sessions()
             log_audit(user, "login_success", detail="role=admin", ip=client_ip)
             cookie_str = self._session_cookie(token, 86400)
             self.send_json(200, {"success": True, "role": "admin"}, {"Set-Cookie": cookie_str})
@@ -1240,8 +1282,9 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     pass
                 clear_login_failures(client_ip)
                 token = secrets.token_hex(32)
-                sessions[token] = {"username": user, "role": "reseller", "created_at": time.time()}
-                save_sessions()
+                with sessions_lock:
+                    sessions[token] = {"username": user, "role": "reseller", "created_at": time.time()}
+                    save_sessions()
                 log_audit(user, "login_success", detail="role=reseller", ip=client_ip)
                 cookie_str = self._session_cookie(token, 86400)
                 self.send_json(200, {"success": True, "role": "reseller"}, {"Set-Cookie": cookie_str})
@@ -1253,12 +1296,16 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
 
     def handle_logout(self, session=None):
         if "Cookie" in self.headers:
-            C = cookies.SimpleCookie(self.headers["Cookie"])
-            if "session" in C:
-                token = C["session"].value
-                if token in sessions:
-                    del sessions[token]
-                    save_sessions()
+            try:
+                C = cookies.SimpleCookie(self.headers["Cookie"])
+                if "session" in C:
+                    token = C["session"].value
+                    with sessions_lock:
+                        if token in sessions:
+                            del sessions[token]
+                            save_sessions()
+            except Exception:
+                pass
         if session:
             log_audit(session.get("username", ""), "logout", ip=self._client_ip())
         cookie_str = self._session_cookie("", 0)
@@ -1316,7 +1363,16 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             return
 
         # --- ADMIN BRANCH ---
-        _, ip, _ = run_cmd("curl -s -4 --max-time 3 icanhazip.com")
+        now_ip = time.time()
+        if _ip_cache["ip"] and (now_ip - _ip_cache["ts"] < 600):
+            ip = _ip_cache["ip"]
+        else:
+            _, ip, _ = run_cmd("curl -s -4 --max-time 3 icanhazip.com", ignore_errors=True)
+            if ip:
+                _ip_cache["ip"] = ip
+                _ip_cache["ts"] = now_ip
+            else:
+                ip = _ip_cache["ip"] or "-"
         
         os_name = "Unknown OS"
         try:
@@ -1460,6 +1516,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         online_pids = get_online_sessions_for_users(all_usernames)
 
         result = []
+        strike_win_min = get_strike_config()["window_min"]
         for u in users:
             un = u["username"]
             total_bw = read_file_int(f"{BW_DIR}/{un}.usage")
@@ -1482,7 +1539,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 pass
             
             online_count = len(online_pids.get(un, set()))
-            st_info = get_user_strike_state(un, get_strike_config()["window_min"])
+            st_info = get_user_strike_state(un, strike_win_min)
             
             u_ext = dict(u)
             u_ext["total_used_bytes"] = total_bw
@@ -2154,11 +2211,12 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
 
         # Invalidate reseller's panel sessions when disabling
         if not now_enabled:
-            tokens_to_remove = [t for t, s in sessions.items() if s.get("username") == username and s.get("role") == "reseller"]
-            for t in tokens_to_remove:
-                del sessions[t]
-            if tokens_to_remove:
-                save_sessions()
+            with sessions_lock:
+                tokens_to_remove = [t for t, s in sessions.items() if s.get("username") == username and s.get("role") == "reseller"]
+                for t in tokens_to_remove:
+                    del sessions[t]
+                if tokens_to_remove:
+                    save_sessions()
 
         self.send_json(200, {"success": True, "enabled": now_enabled, "affected_users": len(owned)})
 
@@ -2205,11 +2263,12 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         write_resellers(resellers)
 
         # Invalidate reseller's sessions
-        tokens_to_remove = [t for t, s in sessions.items() if s.get("username") == username and s.get("role") == "reseller"]
-        for t in tokens_to_remove:
-            del sessions[t]
-        if tokens_to_remove:
-            save_sessions()
+        with sessions_lock:
+            tokens_to_remove = [t for t, s in sessions.items() if s.get("username") == username and s.get("role") == "reseller"]
+            for t in tokens_to_remove:
+                del sessions[t]
+            if tokens_to_remove:
+                save_sessions()
 
         self.send_json(200, {"success": True})
 

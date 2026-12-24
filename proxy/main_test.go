@@ -231,3 +231,39 @@ func TestSimple101Flag(t *testing.T) {
 		t.Fatalf("expected plain 101 with --simple-101, got %q", string(buf[:n]))
 	}
 }
+
+func TestUpgradeWebsocketWithoutKey(t *testing.T) {
+	echoPort, stopEcho := startEchoServer(t)
+	defer stopEcho()
+
+	addr, stopProxy := startTestProxy(t, config{defaultPort: echoPort})
+	defer stopProxy()
+
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	req := "GET /mwaka HTTP/1.1\r\nHost: d2tdf98fk77bwh.cloudfront.net\r\nConnection: Upgrade\r\nUser-Agent: Test\r\nUpgrade: websocket\r\n\r\n"
+	if _, err := io.WriteString(conn, req); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1024)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr := string(buf[:n])
+	if !strings.Contains(hdr, "101 Switching Protocols") || !strings.Contains(hdr, "Upgrade: websocket") || !strings.Contains(hdr, "Connection: Upgrade") || strings.Contains(hdr, "Sec-WebSocket-Accept") {
+		t.Fatalf("unexpected ws upgrade without key response: %q", hdr)
+	}
+	if _, err := io.WriteString(conn, "SSH-2.0-Test\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	n, err = conn.Read(buf)
+	if err != nil || string(buf[:n]) != "SSH-2.0-Test\r\n" {
+		t.Fatalf("expected tunnel echo, got %q err=%v", string(buf[:n]), err)
+	}
+}

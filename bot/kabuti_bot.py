@@ -148,7 +148,7 @@ class NodePanelProxy:
         self.local_panel = local_panel
         self.node_id = node_id
 
-    def request(self, method, path, body=None, timeout=15):
+    def request(self, method, path, body=None, timeout=8):
         nid = urllib.parse.quote(self.node_id, safe="")
         payload = {"method": method, "path": path}
         if body is not None:
@@ -161,7 +161,7 @@ class PanelClient:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
 
-    def request(self, method, path, body=None, timeout=15):
+    def request(self, method, path, body=None, timeout=8):
         url = f"{self.base_url}{path}"
         headers = {"Authorization": f"Bearer {self.api_key}"}
         data = None
@@ -497,7 +497,7 @@ def build_user_card_view(panel, username):
     if strike_banned:
         strike_line = f"\nStrikes: <b>⛔ Auto-banned</b> ({strikes} strike(s))"
     elif strike_until > 0:
-        until_s = datetime.datetime.utcfromtimestamp(strike_until).strftime("%H:%M UTC")
+        until_s = datetime.datetime.fromtimestamp(strike_until, datetime.timezone.utc).strftime("%H:%M UTC")
         strike_line = f"\nStrikes: <b>⏳ Temp-locked until {until_s}</b> ({strikes} strike(s))"
     elif strikes > 0:
         strike_line = f"\nStrikes: <b>⚠️ {strikes}</b>"
@@ -688,7 +688,7 @@ def build_audit_view(panel):
 
 
 def create_backup_archive(source_dir=DB_DIR):
-    stamp = datetime.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
     fd, out_path = tempfile.mkstemp(prefix=f"kabuti-backup-{stamp}-", suffix=".tar.gz")
     os.close(fd)
     with tarfile.open(out_path, "w:gz") as tf:
@@ -1389,7 +1389,7 @@ def alert_loop(cfg, panel, tg, stop_event):
                         tg.send_message(admin_id, msg)
 
             # Daily expiring-soon digest
-            day_key = datetime.datetime.utcnow().strftime("%Y-%m-%d")
+            day_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
             if d.get("expiring_soon_count", 0) > 0 and day_key != last_expiry_day:
                 last_expiry_day = day_key
                 for admin_id in cfg["admin_set"]:
@@ -1399,7 +1399,7 @@ def alert_loop(cfg, panel, tg, stop_event):
                     )
 
         if cfg["daily_backup"]:
-            now_dt = datetime.datetime.utcnow()
+            now_dt = datetime.datetime.now(datetime.timezone.utc)
             day_key = now_dt.strftime("%Y-%m-%d")
             if now_dt.hour == cfg["backup_hour"] and day_key != last_backup_day:
                 last_backup_day = day_key

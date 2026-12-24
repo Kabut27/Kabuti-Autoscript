@@ -332,7 +332,11 @@ func (s *server) handleConn(client net.Conn) {
 	if s.cfg.headerTimeout > 0 {
 		_ = client.SetReadDeadline(time.Now().Add(s.cfg.headerTimeout))
 	}
-	reader := bufio.NewReaderSize(client, 4096)
+	readerSize := s.cfg.maxHeaderBytes
+	if readerSize < 4096 {
+		readerSize = 4096
+	}
+	reader := bufio.NewReaderSize(client, readerSize)
 	rawHead, err := readHTTPHead(client, reader, s.cfg.maxHeaderBytes, s.cfg.headerTimeout, s.cfg.partialTimeout)
 	if err != nil {
 		if strings.Contains(err.Error(), "too large") || strings.Contains(err.Error(), "too long") {
@@ -386,12 +390,15 @@ func (s *server) handleConn(client net.Conn) {
 	if s.cfg.headerTimeout > 0 {
 		_ = client.SetWriteDeadline(time.Now().Add(s.cfg.headerTimeout))
 	}
-	if wsKey := headers["sec-websocket-key"]; !s.cfg.simple101 && strings.EqualFold(headers["upgrade"], "websocket") && wsKey != "" {
-		writeHTTPResponse(client, "101 Switching Protocols", "",
+	if !s.cfg.simple101 && strings.EqualFold(headers["upgrade"], "websocket") {
+		respHeaders := []string{
 			"Upgrade: websocket",
 			"Connection: Upgrade",
-			"Sec-WebSocket-Accept: "+computeWebSocketAccept(wsKey),
-		)
+		}
+		if wsKey := headers["sec-websocket-key"]; wsKey != "" {
+			respHeaders = append(respHeaders, "Sec-WebSocket-Accept: "+computeWebSocketAccept(wsKey))
+		}
+		writeHTTPResponse(client, "101 Switching Protocols", "", respHeaders...)
 	} else {
 		writeHTTPResponse(client, "101 Switching Protocols", "")
 	}
