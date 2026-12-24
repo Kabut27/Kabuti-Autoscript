@@ -579,7 +579,7 @@ def sanitize_node(n):
         "has_key": bool(n.get("api_key", "")),
     }
 
-def remote_node_request(node, method, path, body=None, timeout=8):
+def remote_node_request(node, method, path, body=None, timeout=5):
     import urllib.request
     import urllib.error
     base = str(node.get("url", "")).rstrip("/")
@@ -608,7 +608,7 @@ def remote_node_request(node, method, path, body=None, timeout=8):
 
 def check_node_status(node):
     info = sanitize_node(node)
-    code, dash = remote_node_request(node, "GET", "/api/dashboard", timeout=4)
+    code, dash = remote_node_request(node, "GET", "/api/dashboard", timeout=3)
     if code == 200:
         info.update({
             "online": True,
@@ -927,7 +927,12 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 qs = parse_qs(parsed_path.query)
                 do_check = qs.get("check", ["0"])[0] == "1"
                 nodes = load_nodes()
-                out = [check_node_status(n) for n in nodes] if do_check else [sanitize_node(n) for n in nodes]
+                if do_check and nodes:
+                    from concurrent.futures import ThreadPoolExecutor
+                    with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as ex:
+                        out = list(ex.map(check_node_status, nodes))
+                else:
+                    out = [sanitize_node(n) for n in nodes]
                 self.send_json(200, {"nodes": out})
             elif api_path.startswith("/api/nodes/") and api_path.endswith("/status"):
                 if not self._require_admin(session):
