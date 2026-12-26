@@ -27,6 +27,7 @@
         .bi{width:34px;height:34px;min-width:34px;padding:0;border-radius:var(--rm);background:rgba(255,255,255,.03);color:var(--t2);border:1px solid var(--bs);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:all .15s;font-size:.95rem;}
         .bi:hover{color:var(--a);background:var(--ad);border-color:var(--bg2);}
         .bi:active{transform:scale(.9);}
+        .btn:disabled,.bi:disabled,.uact:disabled{opacity:.45;pointer-events:none;cursor:not-allowed;}
         .ig{display:flex;flex-direction:column;gap:.35rem;margin-bottom:1rem;}
         .ig label{font-size:.68rem;font-weight:600;text-transform:uppercase;letter-spacing:.1em;color:var(--t2);}
         .ig input,.ig select{width:100%;padding:.7rem .9rem;background:var(--ci);border:1px solid var(--bm);border-radius:var(--rm);color:var(--tx);font-size:.85rem;outline:none;transition:all .2s;}
@@ -113,7 +114,11 @@
         .mhd{display:flex;align-items:center;justify-content:space-between;margin-bottom:1.25rem;}
         .mtl{font-size:1.1rem;font-weight:700;}
         .mft{display:flex;gap:.6rem;margin-top:1.25rem;}.mft .btn{flex:1;}
-        .sbox{margin-bottom:1rem;}
+        .sbox{margin-bottom:0;flex:1;min-width:210px;}
+        .utool{display:flex;gap:.6rem;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:.85rem;}
+        .usort{padding:.62rem .8rem;background:var(--ci);border:1px solid var(--bm);border-radius:var(--rm);color:var(--tx);font-size:.78rem;outline:none;min-width:155px;}
+        .usort:focus{border-color:var(--a);}
+        .qdays{display:flex;gap:.35rem;flex-wrap:wrap;margin-bottom:.75rem;}
         .sbox input{width:100%;max-width:340px;padding:.65rem .9rem .65rem 2.3rem;background:var(--ci);border:1px solid var(--bm);border-radius:var(--rl);color:var(--tx);font-size:.82rem;outline:none;transition:all .2s;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' fill='%23505a6e' viewBox='0 0 16 16'%3E%3Cpath d='M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85zm-5.44.156a5 5 0 1 1 0-10 5 5 0 0 1 0 10z'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:.75rem center;}
         .sbox input:focus{border-color:var(--a);box-shadow:0 0 0 3px rgba(212,175,55,.06);}
         .rbar{padding:.85rem 1.1rem;margin-bottom:1.25rem;display:flex;gap:1.25rem;flex-wrap:wrap;}
@@ -214,7 +219,7 @@
             <div class="gc sc ao"><div class="sl">Disk</div><div class="sv" id="dd">--%</div><div class="sd" id="ddd">-- / -- GB</div></div>
             <div class="gc sc ao"><div class="sl">CPU</div><div class="sv" id="dc">--</div><div class="sd">1 min load</div></div>
         </div>
-        <div class="gc sbar ao"><div class="schip"><span class="scl">IP</span><span class="scv mono" id="sip">--</span></div><div class="schip"><span class="scl">OS</span><span class="scv" id="sos">--</span></div><div class="schip"><span class="scl">Uptime</span><span class="scv" id="sup">--</span></div><div class="schip"><span class="scl">Expiring ≤3d</span><span class="scv" id="dxs" style="color:var(--y);">0</span></div><div class="schip"><span class="scl">Expired</span><span class="scv" id="dxe" style="color:var(--r);">0</span></div><div class="schip"><span class="scl">BW Locked</span><span class="scv" id="dxl" style="color:var(--y);">0</span></div></div>
+        <div class="gc sbar ao"><div class="schip"><span class="scl">IP</span><span class="scv mono" id="sip">--</span></div><div class="schip"><span class="scl">OS</span><span class="scv" id="sos">--</span></div><div class="schip"><span class="scl">Uptime</span><span class="scv" id="sup">--</span></div><div class="schip"><span class="scl">Expiring ≤3d</span><span class="scv" id="dxs" style="color:var(--y);">0</span></div><div class="schip"><span class="scl">Expired</span><span class="scv" id="dxe" style="color:var(--r);">0</span></div><div class="schip"><span class="scl">Locked</span><span class="scv" id="dxl" style="color:var(--y);">0</span></div></div>
         <div id="dps"><h2 style="font-size:.95rem;font-weight:600;margin-bottom:.75rem;">Services</h2><div class="pgrid" id="dp"></div></div>
         <div class="gc ao" style="margin-top:1.25rem;padding:1.25rem;">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.75rem;flex-wrap:wrap;gap:.5rem;">
@@ -225,8 +230,17 @@
         </div>
     </section>
     <section id="tab-users" class="tp hidden">
-        <div class="ph"><div><h1 class="pt">Accounts</h1><p style="color:var(--t2);font-size:.78rem;">SSH user management</p></div><div class="pa"><button class="btn bs2 bsm" onclick="exportUsers()">⬇ CSV</button><button class="btn bs2 bsm" onclick="openM('mtr')">⏱ Trial</button><button class="btn bs2 bsm" onclick="openM('mbk')">Bulk</button><button class="btn bp bsm" onclick="openCU()">+ New</button></div></div>
-        <div class="sbox"><input type="text" id="su" placeholder="Search..." oninput="fU()"></div>
+        <div class="ph"><div><h1 class="pt">Accounts</h1><p style="color:var(--t2);font-size:.78rem;">SSH user management</p></div><div class="pa"><button class="btn bd bsm hidden" id="btn-clean-exp" onclick="cleanExpiredUsers(this)">🧹 Clean Expired</button><button class="btn bs2 bsm" onclick="exportUsers()">⬇ CSV</button><button class="btn bs2 bsm" onclick="openTrialM()">⏱ Trial</button><button class="btn bs2 bsm" onclick="openBulkM()">Bulk</button><button class="btn bp bsm" onclick="openCU()">+ New</button></div></div>
+        <div class="utool">
+            <div class="sbox"><input type="text" id="su" placeholder="Search username or owner..." oninput="fU()"></div>
+            <select id="usort" class="usort" onchange="fU()">
+                <option value="default">Sort: Default</option>
+                <option value="online">Sort: Online First</option>
+                <option value="expiry">Sort: Expiring Soon</option>
+                <option value="bw">Sort: Top Bandwidth</option>
+                <option value="az">Sort: Username A–Z</option>
+            </select>
+        </div>
         <div class="fpills" id="ufilters">
             <button type="button" class="fpill a" data-f="all" onclick="setUF('all')">All</button>
             <button type="button" class="fpill" data-f="online" onclick="setUF('online')">Online</button>
@@ -238,7 +252,7 @@
         <div class="ucards" id="ucc"></div>
     </section>
     <section id="tab-resellers" class="tp hidden">
-        <div class="ph"><div><h1 class="pt">Resellers</h1><p style="color:var(--t2);font-size:.78rem;">Manage resellers</p></div><div class="pa"><button class="btn bp bsm" onclick="openM('mcr')">+ New</button></div></div>
+        <div class="ph"><div><h1 class="pt">Resellers</h1><p style="color:var(--t2);font-size:.78rem;">Manage resellers</p></div><div class="pa"><button class="btn bp bsm" onclick="openResellerM()">+ New</button></div></div>
         <div class="gc tw" style="padding:0;overflow:hidden;"><div style="overflow-x:auto;"><table><thead><tr><th>User</th><th>Pass</th><th>Type</th><th>Expiry</th><th>Info</th><th>Status</th><th style="text-align:right;">Actions</th></tr></thead><tbody id="rtb"></tbody></table></div></div>
         <div class="ucards" id="rcc"></div>
     </section>
@@ -332,7 +346,7 @@
                 <button type="button" class="btn bs2 bsm" onclick="lStrikes()">Refresh</button>
             </div>
             <form id="fst" onsubmit="saveStrikeCfg(event)" style="margin-bottom:1rem;">
-                <label style="display:flex;align-items:center;gap:.5rem;font-size:.78rem;color:var(--tx);margin-bottom:.75rem;cursor:pointer;"><input type="checkbox" id="st-en" checked> Enable smart strike enforcement (Strike 1: Kick+Warn, Strike 2+: Temp-Lock, Threshold+: Auto-Ban)</label>
+                <label style="display:flex;align-items:center;gap:.5rem;font-size:.78rem;color:var(--tx);margin-bottom:.75rem;cursor:pointer;"><input type="checkbox" id="st-en"> Enable smart strike enforcement (Strike 1: Kick+Warn, Strike 2+: Temp-Lock, Threshold+: Auto-Ban)</label>
                 <div class="ir" style="grid-template-columns:1fr 1fr 1fr;">
                     <div class="ig"><label>Window (min)</label><input type="number" id="st-win" min="5" max="1440" value="60" required></div>
                     <div class="ig"><label>Temp-Lock (min)</label><input type="number" id="st-lock" min="1" max="1440" value="15" required></div>
@@ -360,15 +374,40 @@
 
 <div class="mo" id="meu"><div class="mb2"><div class="mhd"><h3 class="mtl">Edit Account</h3><button class="bi" onclick="closeM('meu')" style="border:none;">✕</button></div>
 <form id="feu"><input type="hidden" id="euh"><div class="ig"><label>Username</label><input type="text" id="eun" disabled style="opacity:.4;"></div>
-<div class="ig"><label>New Password</label><div style="display:flex;gap:.4rem;"><input type="text" id="eup" style="flex:1;" placeholder="Unchanged"><button type="button" class="btn bs2 bsm" onclick="gp('eup')">Gen</button></div></div>
-<div class="ir"><div class="ig"><label>Days</label><input type="number" id="eud" min="1" placeholder="Keep"></div><div class="ig"><label>Devices</label><input type="number" id="euc" min="1" required></div></div>
+<div class="ig"><label>New Password</label><div style="display:flex;gap:.4rem;"><input type="text" id="eup" style="flex:1;" placeholder="Leave empty to keep current"><button type="button" class="btn bs2 bsm" onclick="gp('eup')">Gen</button></div></div>
+<div class="ir"><div class="ig"><label>Days from Today <span id="eu-exp" style="font-weight:500;color:var(--a);text-transform:none;letter-spacing:0;"></span></label><input type="number" id="eud" min="1" placeholder="Keep current expiry"></div><div class="ig"><label>Devices</label><input type="number" id="euc" min="1" required></div></div>
 <div class="ir"><div class="ig"><label>Total BW (GB)</label><input type="number" step=".1" id="eub" min="0"></div><div class="ig"><label>Daily BW (GB)</label><input type="number" step=".1" id="eudb" min="0"></div></div>
 <div class="mft"><button type="button" class="btn bs2" onclick="closeM('meu')">Cancel</button><button type="submit" class="btn bp">Update</button></div></form></div></div>
 
+<div class="mo" id="mrn"><div class="mb2"><div class="mhd"><h3 class="mtl">Renew Account</h3><button class="bi" onclick="closeM('mrn')" style="border:none;">✕</button></div>
+<form id="frn"><input type="hidden" id="rnh">
+<div style="padding:.65rem .85rem;background:rgba(255,255,255,.025);border:1px solid var(--bs);border-radius:var(--rm);margin-bottom:1rem;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;">
+<div><div style="font-size:.62rem;font-weight:700;color:var(--t3);text-transform:uppercase;letter-spacing:.08em;">Account</div><div class="mono" style="font-size:.95rem;font-weight:700;color:var(--al);" id="rnn">--</div></div>
+<div style="text-align:right;"><div style="font-size:.62rem;font-weight:700;color:var(--t3);text-transform:uppercase;letter-spacing:.08em;">Current Expiry</div><div class="mono" style="font-size:.82rem;color:var(--tx);" id="rne">--</div></div>
+</div>
+<div class="qdays">
+<button type="button" class="btn bs2 bsm" onclick="setRnDays(7)">+7d</button>
+<button type="button" class="btn bs2 bsm" onclick="setRnDays(14)">+14d</button>
+<button type="button" class="btn bs2 bsm" onclick="setRnDays(30)">+30d</button>
+<button type="button" class="btn bs2 bsm" onclick="setRnDays(60)">+60d</button>
+<button type="button" class="btn bs2 bsm" onclick="setRnDays(90)">+90d</button>
+</div>
+<div class="ig"><label>Days to Extend</label><input type="number" id="rnd" value="30" min="1" max="3650" required oninput="updRnCost()"></div>
+<label style="display:flex;align-items:center;gap:.5rem;font-size:.8rem;color:var(--tx);margin-bottom:.55rem;cursor:pointer;"><input type="checkbox" id="rnu" checked> Unlock account &amp; clear locks / strikes</label>
+<label style="display:flex;align-items:center;gap:.5rem;font-size:.8rem;color:var(--t2);margin-bottom:.85rem;cursor:pointer;"><input type="checkbox" id="rnb"> Also reset bandwidth usage counters to 0</label>
+<div id="rnq" class="hidden" style="padding:.55rem .85rem;background:var(--ad);border:1px solid var(--bg2);border-radius:var(--rm);margin-bottom:.85rem;font-size:.72rem;color:var(--al);"></div>
+<div class="mft"><button type="button" class="btn bs2" onclick="closeM('mrn')">Cancel</button><button type="submit" class="btn bp">Renew</button></div></form></div></div>
+
 <div class="mo" id="mbk"><div class="mb2"><div class="mhd"><h3 class="mtl">Bulk Create</h3><button class="bi" onclick="closeM('mbk')" style="border:none;">✕</button></div>
-<form id="fb"><div class="ir"><div class="ig"><label>Prefix</label><input type="text" id="bp2" value="user" required></div><div class="ig"><label>Count</label><input type="number" id="bc" value="5" min="1" max="50" required></div></div>
+<form id="fb"><div class="ir"><div class="ig"><label>Prefix</label><input type="text" id="bp2" value="user" required></div><div class="ig"><label>Count</label><input type="number" id="bc" value="5" min="1" max="100" required></div></div>
 <div class="ir"><div class="ig"><label>Days</label><input type="number" id="bd" value="30" min="1" required></div><div class="ig"><label>Devices</label><input type="number" id="bcc" value="1" min="1" required></div></div>
+<div class="ir"><div class="ig"><label>Total BW (GB)</label><input type="number" step=".1" id="bb" value="0" min="0"></div><div class="ig"><label>Daily BW (GB)</label><input type="number" step=".1" id="bdb" value="0" min="0"></div></div>
 <div class="mft"><button type="button" class="btn bs2" onclick="closeM('mbk')">Cancel</button><button type="submit" class="btn bp">Create</button></div></form></div></div>
+
+<div class="mo" id="mbr"><div class="mb2"><div class="mhd"><h3 class="mtl">Bulk Accounts Created</h3><button class="bi" onclick="closeM('mbr')" style="border:none;">✕</button></div>
+<p style="font-size:.75rem;color:var(--t2);margin-bottom:.65rem;" id="mbr-sub">Copy and save the generated accounts below:</p>
+<textarea id="mbr-txt" class="mono" readonly style="width:100%;height:190px;padding:.75rem;background:var(--ci);border:1px solid var(--bm);border-radius:var(--rm);color:var(--tx);font-size:.76rem;resize:vertical;outline:none;"></textarea>
+<div class="mft"><button type="button" class="btn bs2" onclick="closeM('mbr')">Close</button><button type="button" class="btn bp" onclick="cT(document.getElementById('mbr-txt').value)">📋 Copy All</button></div></div></div>
 
 <div class="mo" id="mtr"><div class="mb2"><div class="mhd"><h3 class="mtl">Trial Account</h3><button class="bi" onclick="closeM('mtr')" style="border:none;">✕</button></div>
 <form id="ftr"><div class="ig"><label>Username (optional)</label><input type="text" id="tn" placeholder="Auto-generated"></div>
@@ -400,7 +439,10 @@
 <div class="mft"><button type="button" class="btn bs2" onclick="closeM('mer')">Cancel</button><button type="submit" class="btn bp">Update</button></div></form></div></div>
 
 <script>
-let U=[],RS=[],NODES=[],ACTIVE_NODE=localStorage.getItem('active_node')||'local',UF='all',RL='admin',ME='',PN='Kabuti Autoscript',PL='🛡️',HCL=false,RT='quota',MY_CREDITS=0,MY_TYPE='quota',_hU='',_hR='',_hD='',_pollBusy=false,_checkingNodes=false;
+let U=[],RS=[],NODES=[],ACTIVE_NODE=localStorage.getItem('active_node')||'local',UF='all',RL='admin',ME='',PN='Kabuti Autoscript',PL='🛡️',HCL=false,RT='quota',MY_CREDITS=0,MY_TYPE='quota',SRV_HOST='',SRV_PORTS=[],_hU='',_hR='',_hD='',_pollBusy=false,_checkingNodes=false;
+const _shownPw=new Set(),_busyAct=new Set();
+const byU=un=>U.find(x=>x.username===un);
+const byR=un=>RS.find(x=>x.username===un);
 const _PATH_SEG=(location.pathname.replace(/^\/+|\/+$/g,'').split('/')[0]||'');
 const _API_PFX=(_PATH_SEG&&_PATH_SEG!=='index.html')?'/'+_PATH_SEG:'';
 const _u=p=>(p.startsWith('/api/')?_API_PFX+p:p);
@@ -439,84 +481,126 @@ document.getElementById('mlo').addEventListener('click',async()=>{try{await _raw
 let poll;function sP(){if(poll)clearInterval(poll);poll=setInterval(async()=>{if(_pollBusy||document.getElementById('av').classList.contains('hidden'))return;_pollBusy=true;try{const t=localStorage.getItem('tab')||'dashboard';if(t==='dashboard')await lD(1);else if(t==='users')await lU(1);else if(t==='resellers')await lR(1);}finally{_pollBusy=false;}},6000);}
 document.getElementById('lf').addEventListener('submit',async e=>{e.preventDefault();const b=document.getElementById('lb');b.disabled=true;b.textContent='...';try{await api('POST','/api/login',{username:document.getElementById('lu').value,password:document.getElementById('lp').value});const m=await api('GET','/api/me');RL=m.role;ME=m.username;MY_TYPE=m.reseller_type||'quota';MY_CREDITS=m.credits||0;setBrand(m.panel_name,m.panel_logo,m.has_custom_logo);T('Welcome','s');sA();}catch(e){T(e.message,'e');}finally{b.disabled=false;b.textContent='Sign In';}});
 
-async function lD(s){try{const d=await api('GET','/api/dashboard');const h=JSON.stringify(d);if(s&&h===_hD)return;_hD=h;document.getElementById('du').textContent=d.user_count;document.getElementById('do').textContent=d.online_sessions;if(d.ram_percent!==undefined){document.getElementById('dr').textContent=d.ram_percent+'%';document.getElementById('drd').textContent=`${d.ram_used_mb}/${d.ram_total_mb} MB`;document.getElementById('dc').textContent=d.cpu_load_1m;document.getElementById('sip').textContent=d.server_ip;document.getElementById('sos').textContent=d.os_name;document.getElementById('sup').textContent=d.uptime;if(d.disk_percent!==undefined){document.getElementById('dd').textContent=d.disk_percent+'%';document.getElementById('ddd').textContent=`${d.disk_used_gb}/${d.disk_total_gb} GB`;}document.getElementById('dxs').textContent=d.expiring_soon_count||0;document.getElementById('dxe').textContent=d.expired_count||0;document.getElementById('dxl').textContent=d.locked_count||0;}if(d.reseller_info){const ri=d.reseller_info;if(ri.type==='credits'){document.getElementById('ri-quota').style.display='none';document.getElementById('ri-credits').style.display='flex';document.getElementById('ri-c').textContent=ri.credits;document.getElementById('ri-expiry-wrap').style.display='none';MY_CREDITS=ri.credits;MY_TYPE='credits';}else{document.getElementById('ri-quota').style.display='flex';document.getElementById('ri-credits').style.display='none';document.getElementById('ri-q').textContent=`${ri.created_users}/${ri.max_users}`;document.getElementById('ri-expiry-wrap').style.display='flex';document.getElementById('ri-e').textContent=ri.expire_date;MY_TYPE='quota';}}if(d.protocols&&d.protocols.length)rP(d.protocols,'dp');else document.getElementById('dp').innerHTML='';if(RL==='admin')await lSess();}catch(e){if(!s)T(ACTIVE_NODE!=='local'?`Node "${ACTIVE_NODE}": ${e.message}`:(e.message||'Dashboard error'),'e');}}
+async function lD(s){try{const d=await api('GET','/api/dashboard');if(d.domain||d.server_ip)SRV_HOST=d.domain||(d.server_ip!=='-'?d.server_ip:'');if(Array.isArray(d.proxy_ports))SRV_PORTS=d.proxy_ports;const h=JSON.stringify(d);if(s&&h===_hD)return;_hD=h;document.getElementById('du').textContent=d.user_count;document.getElementById('do').textContent=d.online_sessions;if(d.ram_percent!==undefined){document.getElementById('dr').textContent=d.ram_percent+'%';document.getElementById('drd').textContent=`${d.ram_used_mb}/${d.ram_total_mb} MB`;document.getElementById('dc').textContent=d.cpu_load_1m;document.getElementById('sip').textContent=d.server_ip;document.getElementById('sos').textContent=d.os_name;document.getElementById('sup').textContent=d.uptime;if(d.disk_percent!==undefined){document.getElementById('dd').textContent=d.disk_percent+'%';document.getElementById('ddd').textContent=`${d.disk_used_gb}/${d.disk_total_gb} GB`;}document.getElementById('dxs').textContent=d.expiring_soon_count||0;document.getElementById('dxe').textContent=d.expired_count||0;document.getElementById('dxl').textContent=d.locked_count||0;}if(d.reseller_info){const ri=d.reseller_info;if(ri.type==='credits'){document.getElementById('ri-quota').style.display='none';document.getElementById('ri-credits').style.display='flex';document.getElementById('ri-c').textContent=ri.credits;document.getElementById('ri-expiry-wrap').style.display='none';MY_CREDITS=ri.credits;MY_TYPE='credits';}else{document.getElementById('ri-quota').style.display='flex';document.getElementById('ri-credits').style.display='none';document.getElementById('ri-q').textContent=`${ri.created_users}/${ri.max_users}`;document.getElementById('ri-expiry-wrap').style.display='flex';document.getElementById('ri-e').textContent=ri.expire_date;MY_TYPE='quota';}}if(d.protocols&&d.protocols.length)rP(d.protocols,'dp');else document.getElementById('dp').innerHTML='';if(RL==='admin')await lSess();}catch(e){if(!s)T(ACTIVE_NODE!=='local'?`Node "${ACTIVE_NODE}": ${e.message}`:(e.message||'Dashboard error'),'e');}}
 
-async function lU(s){try{const d=await api('GET','/api/users');const h=JSON.stringify(d);if(s&&h===_hU)return;_hU=h;U=d.users||[];const si=document.getElementById('su');if(document.activeElement!==si||!si.value)fU();}catch(e){if(!s)T(e.message||'Users error','e');}}
+function uStatusHtml(u){
+if(u.is_expired)return'<span class="badge br" title="Account expired — renew to unlock">Expired</span>';
+const lr=u.lock_reason||'';
+if(lr==='admin')return'<span class="badge by" title="Locked manually by Admin">🔒 Locked</span>';
+if(lr==='reseller')return'<span class="badge bgr" title="Reseller account is disabled">Reseller Off</span>';
+if(lr==='strike_ban')return'<span class="badge br" title="Auto-locked by Multi-Login Strike System">⛔ Strike Ban</span>';
+if(lr==='strike_temp'){const m=Math.max(1,Math.ceil(((u.strike_until||0)-Date.now()/1000)/60));return`<span class="badge by" title="Temporary multi-login lock">⏳ Lock ${m}m</span>`;}
+if(lr==='bw')return'<span class="badge br" title="Total bandwidth quota reached">📦 BW Limit</span>';
+if(lr==='daily_bw')return'<span class="badge by" title="Daily bandwidth quota reached">📅 Daily BW</span>';
+if(lr==='conn')return'<span class="badge by" title="Connection cooldown">⏳ Conn Lock</span>';
+if(u.is_locked)return'<span class="badge by">🔒 Locked</span>';
+return'<span class="badge bg2">Active</span>';
+}
+
+async function lU(s){try{const d=await api('GET','/api/users');const h=JSON.stringify(d);if(s&&h===_hU)return;_hU=h;U=d.users||[];fU();}catch(e){if(!s)T(e.message||'Users error','e');}}
 function setUF(f){UF=f;document.querySelectorAll('#ufilters .fpill').forEach(b=>b.classList.toggle('a',b.dataset.f===f));fU();}
-function fU(){const q=document.getElementById('su').value.toLowerCase();rU(U.filter(u=>{if(!u.username.toLowerCase().includes(q))return false;if(UF==='online')return u.online_sessions>0;if(UF==='expired')return u.is_expired;if(UF==='locked')return u.is_locked&&!u.is_expired;if(UF==='active')return !u.is_locked&&!u.is_expired;return true;}));}
+function fU(){
+let cOn=0,cAct=0,cLk=0,cExp=0;
+U.forEach(u=>{if(u.online_sessions>0)cOn++;if(u.is_expired)cExp++;else if(u.is_locked)cLk++;else cAct++;});
+const pillLabels={all:`All (${U.length})`,online:`Online (${cOn})`,active:`Active (${cAct})`,locked:`Locked (${cLk})`,expired:`Expired (${cExp})`};
+document.querySelectorAll('#ufilters .fpill').forEach(b=>{const k=b.dataset.f;if(pillLabels[k])b.textContent=pillLabels[k];});
+const ceBtn=document.getElementById('btn-clean-exp');
+if(ceBtn){if(cExp>0){ceBtn.textContent=`🧹 Clean Expired (${cExp})`;ceBtn.classList.remove('hidden');}else ceBtn.classList.add('hidden');}
+const q=(document.getElementById('su').value||'').trim().toLowerCase();
+const sortBy=(document.getElementById('usort')||{}).value||'default';
+const filtered=U.filter(u=>{
+if(q&&!u.username.toLowerCase().includes(q)&&!String(u.owner||'').toLowerCase().includes(q))return false;
+if(UF==='online')return u.online_sessions>0;
+if(UF==='expired')return u.is_expired;
+if(UF==='locked')return u.is_locked&&!u.is_expired;
+if(UF==='active')return !u.is_locked&&!u.is_expired;
+return true;
+});
+if(sortBy==='online')filtered.sort((a,b)=>(b.online_sessions||0)-(a.online_sessions||0)||a.username.localeCompare(b.username));
+else if(sortBy==='expiry')filtered.sort((a,b)=>{const da=(!a.expire_date||a.expire_date==='Never')?'9999-99-99':a.expire_date;const db=(!b.expire_date||b.expire_date==='Never')?'9999-99-99':b.expire_date;return da.localeCompare(db)||a.username.localeCompare(b.username);});
+else if(sortBy==='bw')filtered.sort((a,b)=>(b.total_used_bytes||0)-(a.total_used_bytes||0)||a.username.localeCompare(b.username));
+else if(sortBy==='az')filtered.sort((a,b)=>a.username.localeCompare(b.username));
+rU(filtered);
+}
 function rU(list){
 const tb=document.getElementById('utb'),cards=document.getElementById('ucc');tb.innerHTML='';cards.innerHTML='';const isA=RL==='admin';
-if(!list.length){tb.innerHTML=`<tr><td colspan="${isA?8:7}" style="text-align:center;color:var(--t3);padding:2rem;">No accounts</td></tr>`;cards.innerHTML='<div class="gc" style="text-align:center;color:var(--t3);padding:2rem;">No accounts</div>';return;}
+if(!list.length){tb.innerHTML=`<tr><td colspan="${isA?8:7}" style="text-align:center;color:var(--t3);padding:2rem;">No matching accounts</td></tr>`;cards.innerHTML='<div class="gc" style="text-align:center;color:var(--t3);padding:2rem;">No matching accounts</div>';return;}
 list.forEach(u=>{
-const idx=U.indexOf(u);
-const bg=u.is_expired?'<span class="badge br">Expired</span>':u.is_locked?'<span class="badge by">Locked</span>':'<span class="badge bg2">Active</span>';
+const un=u.username,unE=E(un);
+const pwShown=_shownPw.has('u:'+un);
+const pwTxt=pwShown?E(u.password):'••••••';
+const bg=uStatusHtml(u);
 const hasSt=(u.strikes||0)>0||u.strike_banned||(u.strike_until||0)>0;
-const stb=u.strike_banned?' <span class="badge br">⛔ Ban</span>':(u.strike_until||0)>0?` <span class="badge by">⏳ ${u.strikes||0}</span>`:(u.strikes||0)>0?` <span class="badge by">⚠ ${u.strikes}</span>`:'';
-const bw=u.bandwidth_gb>0?`${fB(u.total_used_bytes)}/${u.bandwidth_gb}G`:`${fB(u.total_used_bytes)}/∞`;
+const stb=(!u.strike_banned&&!(u.strike_until>0)&&(u.strikes||0)>0)?` <span class="badge by" title="${u.strikes} multi-login strike(s)">⚠ ${u.strikes}</span>`:'';
+const bwMain=u.bandwidth_gb>0?`${fB(u.total_used_bytes)}/${u.bandwidth_gb}G`:`${fB(u.total_used_bytes)}/∞`;
+const bwDaily=u.daily_bandwidth_gb>0?`<div style="font-size:.66rem;color:var(--t2);margin-top:.1rem;">Day: ${fB(u.daily_used_bytes)}/${u.daily_bandwidth_gb}G</div>`:'';
 const dl2=dL(u.expire_date);
+const showUnlock=u.is_locked||u.is_expired;
 const tr=document.createElement('tr');
-tr.innerHTML=`<td class="mono" style="font-weight:600;color:var(--al);">${E(u.username)}</td>
-<td><span class="mono" style="color:var(--t2);font-size:.78rem;" id="p-${idx}">••••••</span> <span style="cursor:pointer;font-size:.7rem;opacity:.6;" onclick="tpU(${idx},'p-${idx}')">👁</span></td>
+tr.innerHTML=`<td class="mono" style="font-weight:600;color:var(--al);">${unE}</td>
+<td><span class="mono" style="color:var(--t2);font-size:.78rem;" data-upw="${unE}">${pwTxt}</span> <span style="cursor:pointer;font-size:.7rem;opacity:.65;" onclick="togPw('u','${unE}')">👁</span></td>
 <td><span class="mono" style="font-size:.75rem;">${E(u.expire_date)}</span>${dl2?'<br>'+dl2:''}</td>
 <td><span style="color:${u.online_sessions?'var(--t)':'inherit'};font-weight:600;">${u.online_sessions}</span>/${u.conn_limit}</td>
-<td class="mono" style="font-size:.75rem;">${bw}</td><td>${bg}${stb}</td>
+<td class="mono" style="font-size:.75rem;">${bwMain}${bwDaily}</td><td>${bg}${stb}</td>
 ${isA?`<td><span class="badge ${u.owner==='admin'?'by':'bt'}">${E(u.owner||'admin')}</span></td>`:''}
 <td><div class="tda">
-<button class="bi" title="Copy" onclick="cAU(${idx})">📋</button>
-<button class="bi" title="Edit" onclick="eUI(${idx})">✏️</button>
-<button class="bi" title="Renew" onclick="rnUI(${idx})">🔄</button>
-<button class="bi" title="Reset BW" onclick="rbUI(${idx})">♻️</button>
-${hasSt?`<button class="bi" title="Reset Strikes" onclick="rsUI(${idx})">🧹</button>`:''}
-<button class="bi" title="Kick" onclick="kUI(${idx})">⚡</button>
-${u.is_locked?`<button class="bi" title="Unlock" onclick="lkUI(${idx},0)">🔓</button>`:`<button class="bi" title="Lock" onclick="lkUI(${idx},1)">🔒</button>`}
-<button class="bi" title="Delete" style="color:var(--r);" onclick="dUI(${idx})">🗑</button>
+<button class="bi" title="Copy Details" onclick="cAU('${unE}')">📋</button>
+<button class="bi" title="Edit Account" onclick="openEU('${unE}')">✏️</button>
+<button class="bi" title="Renew Account" onclick="openRN('${unE}')">🔄</button>
+<button class="bi" title="Reset Bandwidth" onclick="rbU('${unE}',this)">♻️</button>
+${hasSt?`<button class="bi" title="Reset Strikes" onclick="rsU('${unE}',this)">🧹</button>`:''}
+<button class="bi" title="Kick Active Sessions" onclick="kU('${unE}')">⚡</button>
+${showUnlock?`<button class="bi" title="${u.is_expired?'Renew & Unlock':'Unlock Account'}" onclick="lkU('${unE}',0,this)">🔓</button>`:`<button class="bi" title="Lock Account" onclick="lkU('${unE}',1,this)">🔒</button>`}
+<button class="bi" title="Delete Account" style="color:var(--r);" onclick="dU('${unE}',this)">🗑</button>
 </div></td>`;tb.appendChild(tr);
 const c=document.createElement('div');c.className='gc uc';
-c.innerHTML=`<div class="ucb"><div class="uct"><span class="ucn">${E(u.username)}</span><span>${bg}${stb}</span></div>
+c.innerHTML=`<div class="ucb"><div class="uct"><span class="ucn">${unE}</span><span>${bg}${stb}</span></div>
 <div class="ucg">
-<div class="uf"><span class="ufl">Password</span><span class="ufv"><span class="mono" id="mp-${idx}">••••••</span> <span style="cursor:pointer;opacity:.5;" onclick="tpU(${idx},'mp-${idx}')">👁</span></span></div>
+<div class="uf"><span class="ufl">Password</span><span class="ufv"><span class="mono" data-upw="${unE}">${pwTxt}</span> <span style="cursor:pointer;opacity:.6;" onclick="togPw('u','${unE}')">👁</span></span></div>
 <div class="uf"><span class="ufl">Expiry</span><span class="ufv mono" style="font-size:.78rem;">${E(u.expire_date)}</span>${dl2||''}</div>
 <div class="uf"><span class="ufl">Sessions</span><span class="ufv"><b style="color:${u.online_sessions?'var(--t)':'inherit'}">${u.online_sessions}</b> / ${u.conn_limit}</span></div>
-<div class="uf"><span class="ufl">Bandwidth</span><span class="ufv mono" style="font-size:.78rem;">${bw}</span></div>
+<div class="uf"><span class="ufl">Bandwidth</span><span class="ufv mono" style="font-size:.78rem;">${bwMain}${bwDaily}</span></div>
 ${isA?`<div class="uf"><span class="ufl">Owner</span><span class="badge ${u.owner==='admin'?'by':'bt'}" style="width:fit-content;margin-top:.1rem;">${E(u.owner||'admin')}</span></div>`:''}</div></div>
 <div class="uca">
-<button class="uact" onclick="cAU(${idx})"><span class="uai">📋</span>Copy</button>
-<button class="uact" onclick="eUI(${idx})"><span class="uai">✏️</span>Edit</button>
-<button class="uact" onclick="rnUI(${idx})"><span class="uai">🔄</span>Renew</button>
-<button class="uact" onclick="rbUI(${idx})"><span class="uai">♻️</span>BW</button>
-${hasSt?`<button class="uact" onclick="rsUI(${idx})"><span class="uai">🧹</span>Clear</button>`:''}
-<button class="uact" onclick="kUI(${idx})"><span class="uai">⚡</span>Kick</button>
-${u.is_locked?`<button class="uact" onclick="lkUI(${idx},0)"><span class="uai">🔓</span>Unlock</button>`:`<button class="uact" onclick="lkUI(${idx},1)"><span class="uai">🔒</span>Lock</button>`}
-<button class="uact dng" onclick="dUI(${idx})"><span class="uai">🗑</span>Del</button>
+<button class="uact" onclick="cAU('${unE}')"><span class="uai">📋</span>Copy</button>
+<button class="uact" onclick="openEU('${unE}')"><span class="uai">✏️</span>Edit</button>
+<button class="uact" onclick="openRN('${unE}')"><span class="uai">🔄</span>Renew</button>
+<button class="uact" onclick="rbU('${unE}',this)"><span class="uai">♻️</span>BW</button>
+${hasSt?`<button class="uact" onclick="rsU('${unE}',this)"><span class="uai">🧹</span>Clear</button>`:''}
+<button class="uact" onclick="kU('${unE}')"><span class="uai">⚡</span>Kick</button>
+${showUnlock?`<button class="uact" onclick="lkU('${unE}',0,this)"><span class="uai">🔓</span>Unlock</button>`:`<button class="uact" onclick="lkU('${unE}',1,this)"><span class="uai">🔒</span>Lock</button>`}
+<button class="uact dng" onclick="dU('${unE}',this)"><span class="uai">🗑</span>Del</button>
 </div>`;cards.appendChild(c);});}
 
 async function lR(s){try{const d=await api('GET','/api/resellers');const h=JSON.stringify(d);if(s&&h===_hR)return;_hR=h;RS=d.resellers||[];rR(RS);}catch(e){if(!s)T(e.message||'Resellers error','e');}}
 function rR(list){
 const tb=document.getElementById('rtb'),cards=document.getElementById('rcc');tb.innerHTML='';cards.innerHTML='';
 if(!list.length){tb.innerHTML='<tr><td colspan="7" style="text-align:center;color:var(--t3);padding:2rem;">No resellers</td></tr>';cards.innerHTML='<div class="gc" style="text-align:center;color:var(--t3);padding:2rem;">No resellers</div>';return;}
-list.forEach((r,idx)=>{
+list.forEach(r=>{
+const rn=r.username,rnE=E(rn);
+const pwTxt=_shownPw.has('r:'+rn)?E(r.password):'••••••';
 const isCr=r.type==='credits';
 const bg=r.is_expired&&!isCr?'<span class="badge br">Expired</span>':!r.enabled?'<span class="badge bgr">Disabled</span>':'<span class="badge bg2">Active</span>';
 const tb2=isCr?'<span class="badge" style="background:linear-gradient(135deg,#f0c040,#e6a000);color:#000;font-weight:600;">Credits</span>':'<span class="badge" style="background:var(--bg2);color:var(--t2);">Quota</span>';
 const dl2=isCr?'':dL(r.expire_date);
 const infoCol=isCr?`<span style="color:#f0c040;font-weight:600;">💰 ${r.credits}</span>`:`<span style="color:var(--a);font-weight:600;">${r.created_users}</span>/${r.max_users}`;
 const tr=document.createElement('tr');
-tr.innerHTML=`<td class="mono" style="font-weight:600;color:var(--t);">${E(r.username)}</td>
-<td><span class="mono" style="color:var(--t2);font-size:.78rem;" id="rp-${idx}">••••••</span> <span style="cursor:pointer;font-size:.7rem;opacity:.6;" onclick="tpR(${idx},'rp-${idx}')">👁</span></td>
+tr.innerHTML=`<td class="mono" style="font-weight:600;color:var(--t);">${rnE}</td>
+<td><span class="mono" style="color:var(--t2);font-size:.78rem;" data-rpw="${rnE}">${pwTxt}</span> <span style="cursor:pointer;font-size:.7rem;opacity:.65;" onclick="togPw('r','${rnE}')">👁</span></td>
 <td>${tb2}</td>
 <td><span class="mono" style="font-size:.75rem;">${isCr?'Never':E(r.expire_date)}</span>${dl2?'<br>'+dl2:''}</td>
 <td>${infoCol}</td><td>${bg}</td>
-<td><div class="tda"><button class="bi" title="Copy" onclick="cRU(${idx})">📋</button><button class="bi" title="Edit" onclick="eRI(${idx})">✏️</button><button class="bi" title="${r.enabled?'Disable':'Enable'}" onclick="tRI(${idx})">${r.enabled?'🔒':'🔓'}</button><button class="bi" title="Delete" style="color:var(--r);" onclick="dRI(${idx})">🗑</button></div></td>`;
+<td><div class="tda"><button class="bi" title="Copy" onclick="cRU('${rnE}')">📋</button><button class="bi" title="Edit" onclick="openER('${rnE}')">✏️</button><button class="bi" title="${r.enabled?'Disable':'Enable'}" onclick="tR('${rnE}',this)">${r.enabled?'🔒':'🔓'}</button><button class="bi" title="Delete" style="color:var(--r);" onclick="dR('${rnE}',${Number(r.created_users||0)},this)">🗑</button></div></td>`;
 tb.appendChild(tr);
 const c=document.createElement('div');c.className='gc uc';
-c.innerHTML=`<div class="ucb"><div class="uct"><span class="ucn" style="color:var(--t);">${E(r.username)}</span>${tb2} ${bg}</div>
-<div class="ucg"><div class="uf"><span class="ufl">Password</span><span class="ufv"><span class="mono" id="mrp-${idx}">••••••</span> <span style="cursor:pointer;opacity:.5;" onclick="tpR(${idx},'mrp-${idx}')">👁</span></span></div>
+c.innerHTML=`<div class="ucb"><div class="uct"><span class="ucn" style="color:var(--t);">${rnE}</span>${tb2} ${bg}</div>
+<div class="ucg"><div class="uf"><span class="ufl">Password</span><span class="ufv"><span class="mono" data-rpw="${rnE}">${pwTxt}</span> <span style="cursor:pointer;opacity:.6;" onclick="togPw('r','${rnE}')">👁</span></span></div>
 ${isCr?`<div class="uf"><span class="ufl">Credits</span><span class="ufv" style="color:#f0c040;font-weight:600;">💰 ${r.credits}</span></div>`:`<div class="uf"><span class="ufl">Expiry</span><span class="ufv mono" style="font-size:.78rem;">${E(r.expire_date)}</span>${dl2||''}</div>
 <div class="uf"><span class="ufl">Users</span><span class="ufv"><b style="color:var(--a);">${r.created_users}</b> / ${r.max_users}</span></div>`}</div></div>
-<div class="uca"><button class="uact" onclick="eRI(${idx})"><span class="uai">✏️</span>Edit</button>
-<button class="uact" onclick="tRI(${idx})"><span class="uai">${r.enabled?'🔒':'🔓'}</span>${r.enabled?'Disable':'Enable'}</button>
-<button class="uact dng" onclick="dRI(${idx})"><span class="uai">🗑</span>Delete</button>
-<button class="uact" onclick="cRU(${idx})"><span class="uai">📋</span>Copy</button></div>`;
+<div class="uca"><button class="uact" onclick="openER('${rnE}')"><span class="uai">✏️</span>Edit</button>
+<button class="uact" onclick="tR('${rnE}',this)"><span class="uai">${r.enabled?'🔒':'🔓'}</span>${r.enabled?'Disable':'Enable'}</button>
+<button class="uact dng" onclick="dR('${rnE}',${Number(r.created_users||0)},this)"><span class="uai">🗑</span>Delete</button>
+<button class="uact" onclick="cRU('${rnE}')"><span class="uai">📋</span>Copy</button></div>`;
 cards.appendChild(c);});}
 
 async function lP(s){try{const d=await api('GET','/api/protocols');rP(d,'pg');}catch(e){if(!s)T(e.message||'Services error','e');}}
@@ -530,9 +614,9 @@ async function saveSyncCfg(){const cb=document.getElementById('sync-en');if(!cb)
 async function lNodes(check=0){if(check&&_checkingNodes)return;const box=document.getElementById('nodes-list');if(check){_checkingNodes=true;if(box&&!NODES.length)box.innerHTML='<div style="color:var(--t3);font-size:.75rem;">Checking nodes...</div>';}try{const d=await _rawFetch('GET',check?'/api/nodes?check=1':'/api/nodes',null,check?12000:8000);NODES=d.nodes||[];renderSyncInfo(d.sync);renderNodeBar();if(!box)return;if(!NODES.length){box.innerHTML='<div style="color:var(--t3);font-size:.75rem;">No remote nodes configured yet. Add another VPS below.</div>';return;}box.innerHTML=NODES.map(n=>{const isAct=ACTIVE_NODE===n.id;const st=check?(n.online?`<span class="badge bg2">Online</span>`:`<span class="badge br">Offline</span>`):`<span class="badge bgr">${n.has_key?'Ready':'No Key'}</span>`;const actB=isAct?` <span class="badge bt">Active</span>`:'';const meta=n.online?`Users: ${n.user_count||0} • Online: ${n.online_sessions||0} • RAM: ${n.ram_percent||0}% • Disk: ${n.disk_percent||0}%`:(n.error?E(n.error):E(n.url||''));return `<div class="aitem"><span><b style="color:var(--al);">${E(n.name)}</b> ${n.country?'('+E(n.country)+') ':''}<code class="mono">[${E(n.id)}]</code> ${st}${actB}<br><span style="color:var(--t2);font-size:.66rem;">${meta}</span></span><span style="display:flex;gap:.35rem;align-items:center;"><button type="button" class="btn ${isAct?'bs2':'bp'} bsm" onclick="switchNode('${isAct?'local':E(n.id)}')">${isAct?'Local':'Switch'}</button><button type="button" class="btn bd bsm" onclick="delNode('${E(n.id)}')">Delete</button></span></div>`;}).join('');}catch(e){if(box)box.innerHTML='<div style="color:var(--r);font-size:.75rem;">Failed to load nodes.</div>';}finally{if(check)_checkingNodes=false;}}
 async function addNode(e){e.preventDefault();try{await _rawFetch('POST','/api/nodes',{id:document.getElementById('n-id').value.trim(),name:document.getElementById('n-name').value.trim(),country:document.getElementById('n-cc').value.trim(),url:document.getElementById('n-url').value.trim(),api_key:document.getElementById('n-key').value.trim()});document.getElementById('fn').reset();T('Node added','s');lNodes(1);}catch(err){T(err.message,'e');}}
 async function delNode(id){if(!confirm(`Remove node "${id}"?`))return;try{await _rawFetch('DELETE',`/api/nodes/${encodeURIComponent(id)}`);if(ACTIVE_NODE===id){ACTIVE_NODE='local';localStorage.setItem('active_node','local');}T('Node removed','s');lNodes(0);}catch(err){T(err.message,'e');}}
-async function lStrikes(){const ob=document.getElementById('strike-offenders'),eb=document.getElementById('strike-events');if(!ob||!eb)return;try{const d=await api('GET','/api/strikes');const c=d.config||{};document.getElementById('st-en').checked=c.enabled!==false;document.getElementById('st-win').value=c.window_min||60;document.getElementById('st-lock').value=c.temp_lock_min||15;document.getElementById('st-ban').value=c.ban_threshold||3;const off=d.offenders||[];if(!off.length){ob.innerHTML='<div style="color:var(--t3);font-size:.75rem;">No active offenders.</div>';}else{ob.innerHTML=off.map(o=>{const b=o.strike_banned?'<span class="badge br">Banned</span>':(o.strike_until||0)>0?'<span class="badge by">Temp-locked</span>':`<span class="badge by">${o.strikes||0} strike(s)</span>`;return `<div class="aitem"><span><b class="mono" style="color:var(--al);">${E(o.username)}</b> ${b}</span><button type="button" class="btn bs2 bsm" onclick="rsU('${E(o.username)}')">Reset Strikes</button></div>`;}).join('');}const ev=d.events||[];if(!ev.length){eb.innerHTML='<div style="color:var(--t3);font-size:.75rem;">No strike events yet.</div>';}else{eb.innerHTML=ev.map(x=>`<div class="aitem"><span><b class="mono" style="color:var(--al);">${E(x.user||'')}</b> → <b>${E(x.action||'')}</b> (${x.strikes||0}/${x.threshold||3}) <span style="color:var(--t2);">${E(x.detail||'')}</span></span><span class="mono" style="color:var(--t3);font-size:.66rem;">${E(x.ts||'')}</span></div>`).join('');}}catch(e){}}
+async function lStrikes(){const ob=document.getElementById('strike-offenders'),eb=document.getElementById('strike-events');if(!ob||!eb)return;try{const d=await api('GET','/api/strikes');const c=d.config||{};document.getElementById('st-en').checked=Boolean(c.enabled);document.getElementById('st-win').value=c.window_min||60;document.getElementById('st-lock').value=c.temp_lock_min||15;document.getElementById('st-ban').value=c.ban_threshold||3;const off=d.offenders||[];if(!off.length){ob.innerHTML='<div style="color:var(--t3);font-size:.75rem;">No active offenders.</div>';}else{ob.innerHTML=off.map(o=>{const b=o.strike_banned?'<span class="badge br">Banned</span>':(o.strike_until||0)>0?'<span class="badge by">Temp-locked</span>':`<span class="badge by">${o.strikes||0} strike(s)</span>`;return `<div class="aitem"><span><b class="mono" style="color:var(--al);">${E(o.username)}</b> ${b}</span><button type="button" class="btn bs2 bsm" onclick="rsU('${E(o.username)}',this)">Reset Strikes</button></div>`;}).join('');}const ev=d.events||[];if(!ev.length){eb.innerHTML='<div style="color:var(--t3);font-size:.75rem;">No strike events yet.</div>';}else{eb.innerHTML=ev.map(x=>`<div class="aitem"><span><b class="mono" style="color:var(--al);">${E(x.user||'')}</b> → <b>${E(x.action||'')}</b> (${x.strikes||0}/${x.threshold||3}) <span style="color:var(--t2);">${E(x.detail||'')}</span></span><span class="mono" style="color:var(--t3);font-size:.66rem;">${E(x.ts||'')}</span></div>`).join('');}}catch(e){}}
 async function saveStrikeCfg(e){e.preventDefault();try{await api('PUT','/api/strikes/config',{enabled:document.getElementById('st-en').checked,window_min:+document.getElementById('st-win').value,temp_lock_min:+document.getElementById('st-lock').value,ban_threshold:+document.getElementById('st-ban').value});T('Strike rules saved','s');lStrikes();}catch(err){T(err.message,'e');}}
-async function rsU(u){if(!confirm(`Clear strikes & unlock "${u}" (unless BW-locked)?`))return;try{await api('POST',`/api/users/${encodeURIComponent(u)}/reset-strikes`);T('Strikes cleared','s');lStrikes();lU();}catch(err){T(err.message,'e');}}
+async function rsU(u,btn=null){if(!confirm(`Clear strikes & unlock "${u}" (unless admin/BW-locked)?`))return;if(btn)btn.disabled=true;try{await api('POST',`/api/users/${encodeURIComponent(u)}/reset-strikes`);T('Strikes cleared','s');lStrikes();await lU();}catch(err){T(err.message,'e');}finally{if(btn)btn.disabled=false;}}
 async function genApiKey(){if(!confirm('Generate or rotate the REST API key? Any existing Telegram bot/integration using the old key will need updating.'))return;try{const d=await api('POST','/api/settings/api-key');document.getElementById('api-key-val').textContent=d.api_key;document.getElementById('api-key-box').classList.remove('hidden');document.getElementById('api-key-status').textContent='Configured (scrypt hash)';T('API key generated','s');}catch(e){T(e.message,'e');}}
 function copyApiKey(){cT(document.getElementById('api-key-val').textContent);}
 async function lSess(){const box=document.getElementById('sess-list');if(!box)return;try{const d=await api('GET','/api/sessions');const list=d.sessions||[];if(!list.length){box.innerHTML='<div style="color:var(--t3);font-size:.75rem;">No active sessions.</div>';}else{box.innerHTML=list.map(s=>`<div class="aitem"><span><b class="mono" style="color:var(--al);">${E(s.username)}</b> PID <span class="mono">${E(s.pid)}</span> ${s.client_ip?'• '+E(s.client_ip):''} <span style="color:var(--t3);">(${E(s.tty||'tunnel')})</span></span><button type="button" class="btn bd bsm" onclick="kPid('${E(s.username)}',${Number(s.pid)})">Kick</button></div>`).join('');}}catch(e){}try{const ph=await api('GET','/api/proxy/health');const el=document.getElementById('proxy-health');if(el){if(!ph.configured){el.className='badge bgr';el.textContent='Proxy: N/A';}else{const ok=ph.checks.filter(c=>c.ok);if(ok.length){const ac=ok.reduce((a,c)=>a+(c.data.active_conns||0),0);el.className='badge bg2';el.textContent=`Proxy OK (${ac} active)`;}else{el.className='badge br';el.textContent='Proxy Down';}}}}catch(e){}}
@@ -543,51 +627,64 @@ document.getElementById('ss').addEventListener('input',e=>uPr(e.target.value));
 function uPr(s){const h=location.host,pr=location.protocol||'http:';const p=s.trim().replace(/^\/+/,'');document.getElementById('sur').textContent=p?`${pr}//${h}/${p}`:`${pr}//${h}/`;}
 document.getElementById('sf').addEventListener('submit',async e=>{e.preventDefault();try{const r=await api('PUT','/api/settings',{current_password:document.getElementById('scp').value,new_username:document.getElementById('snu').value,new_password:document.getElementById('snp').value,new_secret:document.getElementById('ss').value,panel_name:document.getElementById('s-pn').value,panel_logo:document.getElementById('s-pl').value});setBrand(r.panel_name,r.panel_logo);T('Saved','s');if(r.secret){const u=`${location.protocol||'http:'}//${location.host}/${r.secret}`;alert(`New URL: ${u}`);location.href=u;}else lS();}catch(e){T(e.message,'e');}});
 
-async function lkU(u,l){try{await api('POST',`/api/users/${encodeURIComponent(u)}/${l?'lock':'unlock'}`);T(`${l?'Locked':'Unlocked'}`,'s');lU();}catch(e){T(e.message,'e');}}
-async function rbU(u){if(!confirm(`Reset bandwidth usage for "${u}"?`))return;try{await api('POST',`/api/users/${encodeURIComponent(u)}/reset-bandwidth`);T('Bandwidth reset','s');lU();}catch(e){T(e.message,'e');}}
-async function dU(u){if(!confirm(`Delete "${u}"?`))return;try{await api('DELETE',`/api/users/${encodeURIComponent(u)}`);T('Deleted','s');lU();}catch(e){T(e.message,'e');}}
-async function rnU(u){const d=prompt(`Renew ${u} — days?`,'30');if(!d||isNaN(d))return;try{await api('POST',`/api/users/${encodeURIComponent(u)}/renew`,{days:+d});T('Renewed','s');lU();}catch(e){T(e.message,'e');}}
-async function tR(u){try{const r=await api('POST',`/api/resellers/${encodeURIComponent(u)}/toggle`);T(`${r.enabled?'Enabled':'Disabled'}`,'s');lR();}catch(e){T(e.message,'e');}}
-async function dR(u,n){let del=false;if(n>0)del=confirm(`Also delete ${n} SSH accounts?`);if(!confirm(`Delete reseller "${u}"?`))return;try{await api('DELETE',`/api/resellers/${encodeURIComponent(u)}?delete_users=${del?'1':'0'}`);T('Deleted','s');lR();}catch(e){T(e.message,'e');}}
+async function lkU(u,l,btn=null){
+const key='lk:'+u;if(_busyAct.has(key))return;
+const rec=byU(u);
+if(!l&&rec&&rec.is_expired){T(`"${u}" expired on ${rec.expire_date} — renew to unlock`,'i');openRN(u,true);return;}
+_busyAct.add(key);if(btn)btn.disabled=true;
+try{
+const res=await api('POST',`/api/users/${encodeURIComponent(u)}/${l?'lock':'unlock'}`);
+const note=(!l&&(res.bw_reset||res.daily_bw_reset))?'Unlocked & reset exceeded BW':(l?'Account locked':'Account unlocked');
+T(note,'s');await lU();
+}catch(e){
+if(!l&&/expired/i.test(e.message||'')){T(e.message,'i');openRN(u,true);}
+else T(e.message,'e');
+}finally{_busyAct.delete(key);if(btn)btn.disabled=false;}
+}
+async function rbU(u,btn=null){if(!confirm(`Reset bandwidth usage for "${u}"?`))return;if(btn)btn.disabled=true;try{await api('POST',`/api/users/${encodeURIComponent(u)}/reset-bandwidth`);T('Bandwidth reset','s');await lU();}catch(e){T(e.message,'e');}finally{if(btn)btn.disabled=false;}}
+async function dU(u,btn=null){if(!confirm(`Permanently delete "${u}"?`))return;if(btn)btn.disabled=true;try{await api('DELETE',`/api/users/${encodeURIComponent(u)}`);_shownPw.delete('u:'+u);T(`Deleted "${u}"`,'s');await lU();}catch(e){T(e.message,'e');}finally{if(btn)btn.disabled=false;}}
+async function cleanExpiredUsers(btn=null){const exp=U.filter(x=>x.is_expired);if(!exp.length){T('No expired accounts','i');return;}if(!confirm(`Permanently delete ${exp.length} expired account(s)?`))return;if(btn)btn.disabled=true;try{const r=await api('POST','/api/users/cleanup-expired',{});exp.forEach(x=>_shownPw.delete('u:'+x.username));T(`Cleaned ${r.count||0} expired account(s)`,'s');await lU();}catch(e){T(e.message,'e');}finally{if(btn)btn.disabled=false;}}
+function setRnDays(n){document.getElementById('rnd').value=n;updRnCost();}
+function updRnCost(){const q=document.getElementById('rnq');if(!q)return;if(RL==='reseller'&&MY_TYPE==='credits'){const d=Math.max(1,+(document.getElementById('rnd').value||30));const cost=Math.ceil(d/30);q.innerHTML=`💰 Cost: <b style="color:#f0c040;">${cost}</b> credit(s) • Balance: <b style="color:#f0c040;">${MY_CREDITS}</b>`;q.classList.remove('hidden');}else q.classList.add('hidden');}
+function openRN(un,forceUnlock=false){const u=byU(un);if(!u)return;document.getElementById('rnh').value=u.username;document.getElementById('rnn').textContent=u.username;document.getElementById('rne').textContent=`${u.expire_date}${u.is_expired?' (Expired)':''}`;document.getElementById('rnd').value='30';document.getElementById('rnu').checked=Boolean(forceUnlock||u.is_locked||u.is_expired);document.getElementById('rnb').checked=Boolean(u.bw_locked||u.daily_locked);updRnCost();openM('mrn');}
+function rnU(u){openRN(u);}
+async function tR(u,btn=null){if(btn)btn.disabled=true;try{const r=await api('POST',`/api/resellers/${encodeURIComponent(u)}/toggle`);T(`${r.enabled?'Enabled':'Disabled'}`,'s');await lR();}catch(e){T(e.message,'e');}finally{if(btn)btn.disabled=false;}}
+async function dR(u,n,btn=null){let del=false;if(n>0)del=confirm(`Also delete ${n} SSH accounts?`);if(!confirm(`Delete reseller "${u}"?`))return;if(btn)btn.disabled=true;try{await api('DELETE',`/api/resellers/${encodeURIComponent(u)}?delete_users=${del?'1':'0'}`);_shownPw.delete('r:'+u);T('Deleted','s');await lR();}catch(e){T(e.message,'e');}finally{if(btn)btn.disabled=false;}}
 async function exportUsers(){try{if(ACTIVE_NODE!=='local'){const cv=v=>{const s=String(v??'');const safe=/^[=+\-@\t\r]/.test(s)?"'"+s:s;return`"${safe.replace(/"/g,'""')}"`;};const rows=[['username','expire_date','conn_limit','bandwidth_gb','daily_bandwidth_gb','online_sessions','status','owner'].join(',')].concat(U.map(u=>[u.username,u.expire_date,u.conn_limit,u.bandwidth_gb,u.daily_bandwidth_gb,u.online_sessions,u.is_expired?'expired':u.is_locked?'locked':'active',u.owner||'admin'].map(cv).join(',')));const blob=new Blob([rows.join('\n')],{type:'text/csv'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`kabuti-${ACTIVE_NODE}-users.csv`;a.click();URL.revokeObjectURL(a.href);T('CSV exported','s');return;}const r=await fetch(_u('/api/users/export?format=csv'),{credentials:'same-origin'});if(!r.ok)throw new Error('Export failed');const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='kabuti-autoscript-users.csv';a.click();URL.revokeObjectURL(a.href);T('CSV exported','s');}catch(e){T(e.message,'e');}}
-function tpU(i,id){const u=U[i];if(u)tp(id,u.password);}
-function tpR(i,id){const r=RS[i];if(r)tp(id,r.password);}
-function cAU(i){const u=U[i];if(u)cA(u.username,u.password,u.expire_date,u.bandwidth_gb,u.daily_bandwidth_gb,u.conn_limit);}
-function eUI(i){const u=U[i];if(u)eU(u.username,u.conn_limit,u.bandwidth_gb,u.daily_bandwidth_gb);}
-function rnUI(i){const u=U[i];if(u)rnU(u.username);}
-function rbUI(i){const u=U[i];if(u)rbU(u.username);}
-function rsUI(i){const u=U[i];if(u)rsU(u.username);}
-function kUI(i){const u=U[i];if(u)kU(u.username);}
-function lkUI(i,l){const u=U[i];if(u)lkU(u.username,l);}
-function dUI(i){const u=U[i];if(u)dU(u.username);}
-function cRU(i){const r=RS[i];if(r)cR2(r.username,r.password,r.type==='credits'?'Never':r.expire_date,r.type==='credits'?'credits':'quota',r.created_users,r.max_users,r.credits||0);}
-function eRI(i){const r=RS[i];if(r)eR(r.username,r.max_users,r.type==='credits'?'credits':'quota',r.credits||0);}
-function tRI(i){const r=RS[i];if(r)tR(r.username);}
-function dRI(i){const r=RS[i];if(r)dR(r.username,r.created_users);}
+function togPw(kind,un){const key=kind+':'+un;const rec=kind==='u'?byU(un):byR(un);if(!rec)return;if(_shownPw.has(key))_shownPw.delete(key);else _shownPw.add(key);const show=_shownPw.has(key);const attr=kind==='u'?'data-upw':'data-rpw';document.querySelectorAll(`[${attr}]`).forEach(el=>{if(el.getAttribute(attr)===un)el.textContent=show?rec.password:'••••••';});}
+function cAU(un){const u=byU(un);if(u)cA(u.username,u.password,u.expire_date,u.bandwidth_gb,u.daily_bandwidth_gb,u.conn_limit);}
+function cRU(un){const r=byR(un);if(r)cR2(r.username,r.password,r.type==='credits'?'Never':r.expire_date,r.type==='credits'?'credits':'quota',r.created_users,r.max_users,r.credits||0);}
 document.addEventListener('keydown',e=>{if(e.key==='Escape')document.querySelectorAll('.mo.active').forEach(m=>m.classList.remove('active'));});
 document.querySelectorAll('.mo').forEach(m=>m.addEventListener('click',e=>{if(e.target===m)m.classList.remove('active');}));
 async function sysReboot(){const target=ACTIVE_NODE==='local'?'this server':`remote node "${ACTIVE_NODE}"`;if(!confirm(`Reboot ${target}? This will disconnect all users temporarily.`))return;try{await api('POST','/api/system/reboot');T('Rebooting...','s');if(ACTIVE_NODE==='local')setTimeout(()=>sL(),2000);}catch(e){T(e.message,'e');}}
 
 function openM(id){document.getElementById(id).classList.add('active');}
 function closeM(id){document.getElementById(id).classList.remove('active');}
-function openCU(){if(RL==='reseller'){api('GET','/api/me').then(m=>{MY_TYPE=m.reseller_type||'quota';MY_CREDITS=m.credits||0;if(MY_TYPE==='credits'){const q=document.getElementById('cq');q.innerHTML=`💰 <b style="color:#f0c040;">${MY_CREDITS}</b> credits remaining (1 credit = 30 days)`;q.classList.remove('hidden');}else{if(m.created_users>=m.max_users){T(`Limit (${m.max_users})`,'e');return;}const q=document.getElementById('cq');q.textContent=`${m.created_users}/${m.max_users} quota used`;q.classList.remove('hidden');}openM('mcu');}).catch(e=>T(e.message,'e'));}else{document.getElementById('cq').classList.add('hidden');openM('mcu');}}
-function eU(u,c,b,d){document.getElementById('euh').value=u;document.getElementById('eun').value=u;document.getElementById('euc').value=c;document.getElementById('eub').value=b;document.getElementById('eudb').value=d;openM('meu');}
-let _origCr=0;function eR(u,m,t,cr){document.getElementById('erh').value=u;document.getElementById('ern').value=u;document.getElementById('ert').value=t||'quota';if(t==='credits'){document.getElementById('erq-fields').classList.add('hidden');document.getElementById('erc-fields').classList.remove('hidden');_origCr=cr||0;document.getElementById('erc-cur').textContent=_origCr;document.getElementById('ersc').value=_origCr;document.getElementById('erc-delta').innerHTML='';document.getElementById('erm').removeAttribute('required');document.getElementById('ersc').oninput=updCrDelta;}else{document.getElementById('erq-fields').classList.remove('hidden');document.getElementById('erc-fields').classList.add('hidden');document.getElementById('erm').value=m;document.getElementById('erm').setAttribute('required','');}openM('mer');}
+function openCU(){document.getElementById('fcu').reset();gp('cp');if(RL==='reseller'){api('GET','/api/me').then(m=>{MY_TYPE=m.reseller_type||'quota';MY_CREDITS=m.credits||0;if(MY_TYPE==='credits'){const q=document.getElementById('cq');q.innerHTML=`💰 <b style="color:#f0c040;">${MY_CREDITS}</b> credits remaining (1 credit = 30 days)`;q.classList.remove('hidden');}else{if(m.created_users>=m.max_users){T(`Limit (${m.max_users})`,'e');return;}const q=document.getElementById('cq');q.textContent=`${m.created_users}/${m.max_users} quota used`;q.classList.remove('hidden');}openM('mcu');setTimeout(()=>document.getElementById('cn').focus(),60);}).catch(e=>T(e.message,'e'));}else{document.getElementById('cq').classList.add('hidden');openM('mcu');setTimeout(()=>document.getElementById('cn').focus(),60);}}
+function openTrialM(){document.getElementById('ftr').reset();document.getElementById('tq').classList.add('hidden');openM('mtr');}
+function openBulkM(){document.getElementById('fb').reset();openM('mbk');}
+function openResellerM(){document.getElementById('fcr').reset();gp('rp2');setRT('quota');openM('mcr');setTimeout(()=>document.getElementById('rn').focus(),60);}
+function openEU(un){const u=byU(un);if(!u)return;eU(u.username,u.conn_limit,u.bandwidth_gb,u.daily_bandwidth_gb,u.expire_date);}
+function eU(u,c,b,d,exp=''){document.getElementById('euh').value=u;document.getElementById('eun').value=u;document.getElementById('eup').value='';document.getElementById('eud').value='';const exEl=document.getElementById('eu-exp');if(exEl)exEl.textContent=exp?`(cur: ${exp})`:'';document.getElementById('euc').value=c;document.getElementById('eub').value=b;document.getElementById('eudb').value=d;openM('meu');}
+let _origCr=0;
+function openER(un){const r=byR(un);if(!r)return;eR(r.username,r.max_users,r.type==='credits'?'credits':'quota',r.credits||0);}
+function eR(u,m,t,cr){document.getElementById('erh').value=u;document.getElementById('ern').value=u;document.getElementById('erp').value='';document.getElementById('erd').value='';document.getElementById('ert').value=t||'quota';if(t==='credits'){document.getElementById('erq-fields').classList.add('hidden');document.getElementById('erc-fields').classList.remove('hidden');_origCr=cr||0;document.getElementById('erc-cur').textContent=_origCr;document.getElementById('ersc').value=_origCr;document.getElementById('erc-delta').innerHTML='';document.getElementById('erm').removeAttribute('required');document.getElementById('ersc').oninput=updCrDelta;}else{document.getElementById('erq-fields').classList.remove('hidden');document.getElementById('erc-fields').classList.add('hidden');document.getElementById('erm').value=m;document.getElementById('erm').setAttribute('required','');}openM('mer');}
 function adjCr(n){const el=document.getElementById('ersc');el.value=Math.max(0,(+el.value||0)+n);updCrDelta();}
 function updCrDelta(){const nv=+(document.getElementById('ersc').value||0);const d=nv-_origCr;const el=document.getElementById('erc-delta');if(d===0){el.innerHTML='';}else if(d>0){el.innerHTML=`<span style="color:var(--g);">▲ +${d} credits</span>`;}else{el.innerHTML=`<span style="color:var(--r);">▼ ${d} credits</span>`;}}
 let CRT='quota';function setRT(t){CRT=t;document.getElementById('rt-quota').className=t==='quota'?'btn bsm bp':'btn bsm bs2';document.getElementById('rt-credits').className=t==='credits'?'btn bsm bp':'btn bsm bs2';if(t==='credits'){document.getElementById('rq-fields').classList.add('hidden');document.getElementById('rc-fields').classList.remove('hidden');document.getElementById('rd').removeAttribute('required');document.getElementById('rm').removeAttribute('required');}else{document.getElementById('rq-fields').classList.remove('hidden');document.getElementById('rc-fields').classList.add('hidden');document.getElementById('rd').setAttribute('required','');document.getElementById('rm').setAttribute('required','');}}
 
-document.getElementById('fcu').addEventListener('submit',async e=>{e.preventDefault();try{await api('POST','/api/users',{username:document.getElementById('cn').value,password:document.getElementById('cp').value,days:+document.getElementById('cd').value,conn_limit:+document.getElementById('cc').value,bandwidth_gb:+(document.getElementById('cb').value||0),daily_bandwidth_gb:+(document.getElementById('cdb').value||0)});T('Created','s');closeM('mcu');lU();}catch(e){T(e.message,'e');}});
-document.getElementById('feu').addEventListener('submit',async e=>{e.preventDefault();const u=document.getElementById('euh').value,b={conn_limit:+document.getElementById('euc').value,bandwidth_gb:+(document.getElementById('eub').value||0),daily_bandwidth_gb:+(document.getElementById('eudb').value||0)};const p=document.getElementById('eup').value;if(p)b.password=p;const d=document.getElementById('eud').value;if(d)b.days=+d;try{await api('PUT',`/api/users/${encodeURIComponent(u)}`,b);T('Updated','s');closeM('meu');lU();}catch(e){T(e.message,'e');}});
-document.getElementById('fb').addEventListener('submit',async e=>{e.preventDefault();try{const r=await api('POST','/api/users/bulk',{prefix:document.getElementById('bp2').value,count:+document.getElementById('bc').value,days:+document.getElementById('bd').value,conn_limit:+document.getElementById('bcc').value});T(`${r.users?r.users.length:0} created`,'s');closeM('mbk');lU();}catch(e){T(e.message,'e');}});
-document.getElementById('fcr').addEventListener('submit',async e=>{e.preventDefault();try{const b={username:document.getElementById('rn').value,password:document.getElementById('rp2').value,type:CRT};if(CRT==='credits'){b.credits=+(document.getElementById('rcr').value||0);}else{b.days=+document.getElementById('rd').value;b.max_users=+document.getElementById('rm').value;}await api('POST','/api/resellers',b);T('Created','s');closeM('mcr');lR();}catch(e){T(e.message,'e');}});
-document.getElementById('fer').addEventListener('submit',async e=>{e.preventDefault();const u=document.getElementById('erh').value,t=document.getElementById('ert').value,b={};const p=document.getElementById('erp').value;if(p)b.password=p;if(t==='credits'){const sc=document.getElementById('ersc').value;if(sc!=='')b.set_credits=+sc;}else{b.max_users=+document.getElementById('erm').value;const d=document.getElementById('erd').value;if(d)b.days=+d;}try{await api('PUT',`/api/resellers/${encodeURIComponent(u)}`,b);T('Updated','s');closeM('mer');lR();}catch(e){T(e.message,'e');}});
-document.getElementById('ftr').addEventListener('submit',async e=>{e.preventDefault();try{const r=await api('POST','/api/users/trial',{username:document.getElementById('tn').value,password:document.getElementById('tp2').value,hours:+document.getElementById('th').value,conn_limit:+document.getElementById('tc2').value,bandwidth_gb:+(document.getElementById('tb').value||0)});T(`Trial ${r.username} created (expires ${r.expiry_time})`,'s');closeM('mtr');lU();}catch(e){T(e.message,'e');}});
+document.getElementById('fcu').addEventListener('submit',async e=>{e.preventDefault();const sb=e.target.querySelector('button[type="submit"]');if(sb)sb.disabled=true;try{const nu=await api('POST','/api/users',{username:document.getElementById('cn').value.trim(),password:document.getElementById('cp').value,days:+document.getElementById('cd').value,conn_limit:+document.getElementById('cc').value,bandwidth_gb:+(document.getElementById('cb').value||0),daily_bandwidth_gb:+(document.getElementById('cdb').value||0)});T(`Created "${nu.username}"`,'s');closeM('mcu');await lU();}catch(e){T(e.message,'e');}finally{if(sb)sb.disabled=false;}});
+document.getElementById('feu').addEventListener('submit',async e=>{e.preventDefault();const sb=e.target.querySelector('button[type="submit"]');if(sb)sb.disabled=true;const u=document.getElementById('euh').value,b={conn_limit:+document.getElementById('euc').value,bandwidth_gb:+(document.getElementById('eub').value||0),daily_bandwidth_gb:+(document.getElementById('eudb').value||0)};const p=document.getElementById('eup').value;if(p)b.password=p;const d=document.getElementById('eud').value;if(d)b.days=+d;try{await api('PUT',`/api/users/${encodeURIComponent(u)}`,b);T(`Updated "${u}"`,'s');closeM('meu');await lU();}catch(e){T(e.message,'e');}finally{if(sb)sb.disabled=false;}});
+document.getElementById('frn').addEventListener('submit',async e=>{e.preventDefault();const sb=e.target.querySelector('button[type="submit"]');if(sb)sb.disabled=true;const u=document.getElementById('rnh').value,days=+document.getElementById('rnd').value,unlock=document.getElementById('rnu').checked,reset_bandwidth=document.getElementById('rnb').checked;try{const r=await api('POST',`/api/users/${encodeURIComponent(u)}/renew`,{days,unlock,reset_bandwidth});T(`Renewed "${u}" → ${r.expire_date}`,'s');closeM('mrn');await lU();}catch(err){T(err.message,'e');}finally{if(sb)sb.disabled=false;}});
+document.getElementById('fb').addEventListener('submit',async e=>{e.preventDefault();const sb=e.target.querySelector('button[type="submit"]');if(sb)sb.disabled=true;try{const r=await api('POST','/api/users/bulk',{prefix:document.getElementById('bp2').value.trim(),count:+document.getElementById('bc').value,days:+document.getElementById('bd').value,conn_limit:+document.getElementById('bcc').value,bandwidth_gb:+(document.getElementById('bb').value||0),daily_bandwidth_gb:+(document.getElementById('bdb').value||0)});const list=r.users||[];T(`${list.length} account(s) created`,'s');closeM('mbk');await lU();if(list.length){const host=SRV_HOST||location.hostname;document.getElementById('mbr-sub').textContent=`Created ${list.length} account(s) on ${host}:`;document.getElementById('mbr-txt').value=list.map(x=>`${x.username}:${x.password}  (exp: ${x.expire_date}, dev: ${x.conn_limit}${x.bandwidth_gb>0?', bw: '+x.bandwidth_gb+'G':''})`).join('\n');openM('mbr');}}catch(e){T(e.message,'e');}finally{if(sb)sb.disabled=false;}});
+document.getElementById('fcr').addEventListener('submit',async e=>{e.preventDefault();const sb=e.target.querySelector('button[type="submit"]');if(sb)sb.disabled=true;try{const b={username:document.getElementById('rn').value.trim(),password:document.getElementById('rp2').value,type:CRT};if(CRT==='credits'){b.credits=+(document.getElementById('rcr').value||0);}else{b.days=+document.getElementById('rd').value;b.max_users=+document.getElementById('rm').value;}await api('POST','/api/resellers',b);T('Created','s');closeM('mcr');await lR();}catch(e){T(e.message,'e');}finally{if(sb)sb.disabled=false;}});
+document.getElementById('fer').addEventListener('submit',async e=>{e.preventDefault();const sb=e.target.querySelector('button[type="submit"]');if(sb)sb.disabled=true;const u=document.getElementById('erh').value,t=document.getElementById('ert').value,b={};const p=document.getElementById('erp').value;if(p)b.password=p;if(t==='credits'){const sc=document.getElementById('ersc').value;if(sc!=='')b.set_credits=+sc;}else{b.max_users=+document.getElementById('erm').value;const d=document.getElementById('erd').value;if(d)b.days=+d;}try{await api('PUT',`/api/resellers/${encodeURIComponent(u)}`,b);T('Updated','s');closeM('mer');await lR();}catch(e){T(e.message,'e');}finally{if(sb)sb.disabled=false;}});
+document.getElementById('ftr').addEventListener('submit',async e=>{e.preventDefault();const sb=e.target.querySelector('button[type="submit"]');if(sb)sb.disabled=true;try{const r=await api('POST','/api/users/trial',{username:document.getElementById('tn').value.trim(),password:document.getElementById('tp2').value,hours:+document.getElementById('th').value,conn_limit:+document.getElementById('tc2').value,bandwidth_gb:+(document.getElementById('tb').value||0)});T(`Trial ${r.username} created (expires ${r.expiry_time})`,'s');closeM('mtr');await lU();}catch(e){T(e.message,'e');}finally{if(sb)sb.disabled=false;}});
 
 function gp(id){const c='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';let r='';for(let i=0;i<10;i++)r+=c[Math.floor(Math.random()*c.length)];document.getElementById(id).value=r;}
-function tp(id,p){const e=document.getElementById(id);e.textContent=e.textContent==='••••••'?p:'••••••';}
+function tp(id,p){const e=document.getElementById(id);if(e)e.textContent=e.textContent==='••••••'?p:'••••••';}
 function cT(t){if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t);T('Copied','i');}else{const a=document.createElement('textarea');a.value=t;a.style.position='fixed';a.style.left='-9999px';document.body.appendChild(a);a.select();try{document.execCommand('copy');T('Copied','i');}catch(e){T('Failed','e');}document.body.removeChild(a);}}
-function cA(u,p,e,b,d,c){let t=`👤 ${u}\n🔑 ${p}\n📅 ${e}\n🔌 ${c} devices\n`;if(b>0||d>0){t+='📊 ';if(b>0)t+=`${b}GB total `;if(d>0)t+=`${d}GB/day`;t+='\n';}cT(t);}
+function cA(u,p,e,b,d,c){const host=SRV_HOST||location.hostname;let t=`🌐 Host: ${host}\n`;if(SRV_PORTS&&SRV_PORTS.length)t+=`⚡ Proxy Port: ${SRV_PORTS.join(', ')}\n`;t+=`👤 User: ${u}\n🔑 Pass: ${p}\n📅 Exp: ${e}\n🔌 Devices: ${c}\n`;if(b>0||d>0){t+='📊 BW: ';if(b>0)t+=`${b}GB total `;if(d>0)t+=`${d}GB/day`;t+='\n';}cT(t);}
 function cR(u,p,e,c,m){const url=location.origin+_API_PFX;cT(`👤 Reseller: ${u}\n🔑 ${p}\n📅 ${e}\n👥 Users: ${c} / ${m}\n🌐 Panel: ${url}\n`);}
 function cR2(u,p,e,t,c,m,cr){const url=location.origin+_API_PFX;let txt=`👤 Reseller: ${u}\n🔑 ${p}\n`;if(t==='credits'){txt+=`💰 Credits: ${cr}\n`;}else{txt+=`📅 ${e}\n👥 Users: ${c} / ${m}\n`;}txt+=`🌐 Panel: ${url}\n`;cT(txt);}
 async function uploadLogo(){const f=document.getElementById('s-lf').files[0];if(!f){T('Select a PNG file','e');return;}if(f.size>2097152){T('Max 2MB','e');return;}if(!f.type.includes('png')){T('PNG only','e');return;}try{const r=await fetch(_u('/api/logo/upload'),{method:'POST',credentials:'same-origin',body:f});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');T('Logo uploaded','s');setBrand(null,d.panel_logo,true);lS();}catch(e){T(e.message,'e');}}

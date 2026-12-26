@@ -487,7 +487,22 @@ def build_user_card_view(panel, username):
         return f"❌ User <code>{html_esc(username)}</code> not found.", {
             "inline_keyboard": [[{"text": "👥 Users", "callback_data": "ul:all:0"}, {"text": "🏠 Menu", "callback_data": "home"}]]
         }
-    status = "🔴 Expired" if u.get("is_expired") else ("🟡 Locked" if u.get("is_locked") else "🟢 Active")
+    reason_map = {
+        "admin": "🟡 Locked (Admin)",
+        "reseller": "🟡 Locked (Reseller Off)",
+        "strike_ban": "⛔ Locked (Strike Ban)",
+        "strike_temp": "⏳ Locked (Temp Strike)",
+        "bw": "📦 Locked (BW Limit)",
+        "daily_bw": "📅 Locked (Daily BW)",
+        "conn": "⏳ Locked (Conn Cooldown)",
+        "system": "🟡 Locked",
+    }
+    if u.get("is_expired"):
+        status = "🔴 Expired"
+    elif u.get("is_locked"):
+        status = reason_map.get(u.get("lock_reason", ""), "🟡 Locked")
+    else:
+        status = "🟢 Active"
     bw_used = fmt_bw(u.get("total_used_bytes", 0))
     bw_lim = f"{u.get('bandwidth_gb', 0)} GB" if u.get("bandwidth_gb", 0) else "∞"
     daily_lim = f"{u.get('daily_bandwidth_gb', 0)} GB/day" if u.get("daily_bandwidth_gb", 0) else "∞"
@@ -906,12 +921,20 @@ def handle_callback(data, chat_id, panel, tg=None):
         }
     if data.startswith("ua:"):
         _, action, un = data.split(":", 2)
-        panel.request("POST", f"/api/users/{urllib.parse.quote(un, safe='')}/{action}", {})
-        return build_user_card_view(panel, un)
+        code, resp = panel.request("POST", f"/api/users/{urllib.parse.quote(un, safe='')}/{action}", {})
+        text, kb = build_user_card_view(panel, un)
+        if code != 200:
+            text += f"\n\n⚠️ <b>{html_esc(resp.get('error', f'HTTP {code}'))}</b>"
+        elif action == "unlock" and (resp.get("bw_reset") or resp.get("daily_bw_reset")):
+            text += "\n\n✅ <i>Unlocked and reset exceeded bandwidth quota.</i>"
+        return text, kb
     if data.startswith("ur:"):
         _, un, days_s = data.split(":", 2)
-        panel.request("POST", f"/api/users/{urllib.parse.quote(un, safe='')}/renew", {"days": int(days_s)})
-        return build_user_card_view(panel, un)
+        code, resp = panel.request("POST", f"/api/users/{urllib.parse.quote(un, safe='')}/renew", {"days": int(days_s), "unlock": True})
+        text, kb = build_user_card_view(panel, un)
+        if code != 200:
+            text += f"\n\n⚠️ <b>{html_esc(resp.get('error', f'HTTP {code}'))}</b>"
+        return text, kb
     if data.startswith("up:"):
         un = data[3:]
         new_pw = gen_password()

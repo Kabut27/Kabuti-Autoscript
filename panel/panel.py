@@ -68,6 +68,7 @@ login_lock = threading.Lock()
 audit_lock = threading.Lock()
 sync_state_lock = threading.RLock()
 sync_run_lock = threading.Lock()
+_sync_pending = threading.Event()
 _ip_cache = {"ip": "", "ts": 0.0}
 
 def _chmod_private(path):
@@ -245,11 +246,101 @@ def _is_bw_locked(username):
 def _is_admin_locked(username):
     return os.path.exists(os.path.join(BW_DIR, f"{username}.admin_locked"))
 
+def _is_reseller_locked(username):
+    return os.path.exists(os.path.join(BW_DIR, f"{username}.reseller_locked"))
+
 def _is_strike_locked(username):
     if os.path.exists(os.path.join(BW_DIR, f"{username}.strike_banned")):
         return True
     until = read_file_int(os.path.join(BW_DIR, f"{username}.strike_until"), 0)
     return until > int(time.time())
+
+def _is_user_expired(expire_date, today=None):
+    if not expire_date or expire_date == "Never":
+        return False
+    try:
+        exp_d = datetime.strptime(str(expire_date).strip(), "%Y-%m-%d").date()
+        return exp_d < (today or datetime.now().date())
+    except ValueError:
+        return False
+
+def _use_direct_etc_auth_files():
+    return (
+        DB_FILE == "/etc/kabuti-autoscript/users.db"
+        and os.access("/etc/passwd", os.R_OK)
+        and os.access("/etc/shadow", os.R_OK)
+    )
+
+def _get_system_account_states(usernames):
+    """Batch-check OS existence and shadow lock state without 2*N subprocesses."""
+    target = set(usernames or ())
+    if not target:
+        return {}
+    states = {}
+    if _use_direct_etc_auth_files():
+        try:
+            passwd_users = set()
+            with open("/etc/passwd", "r", encoding="utf-8", errors="replace") as pf:
+                for line in pf:
+                    uname = line.split(":", 1)[0].strip()
+                    if uname:
+                        passwd_users.add(uname)
+            shadow_locked = set()
+            with open("/etc/shadow", "r", encoding="utf-8", errors="replace") as sf:
+                for line in sf:
+                    parts = line.split(":", 2)
+                    if len(parts) >= 2 and parts[0] in target and parts[1].startswith("!"):
+                        shadow_locked.add(parts[0])
+            for un in target:
+                states[un] = {"exists": un in passwd_users, "os_locked": un in shadow_locked}
+            return states
+        except Exception:
+            pass
+
+    seen = {}
+    code_sa, out_sa, _ = run_cmd(["passwd", "-Sa"], ignore_errors=True)
+    if code_sa == 0 and out_sa:
+        for line in out_sa.splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                seen[parts[0]] = (parts[1] == "L")
+
+    for un in target:
+        if un in seen:
+            states[un] = {"exists": True, "os_locked": seen[un]}
+        else:
+            c_id, _, _ = run_cmd(["id", un], ignore_errors=True)
+            states[un] = {"exists": (c_id == 0), "os_locked": False}
+    return states
+
+def _is_system_user_locked(username):
+    if _use_direct_etc_auth_files():
+        try:
+            with open("/etc/shadow", "r", encoding="utf-8", errors="replace") as sf:
+                for line in sf:
+                    parts = line.split(":", 2)
+                    if len(parts) >= 2 and parts[0] == username:
+                        return parts[1].startswith("!")
+            return False
+        except Exception:
+            pass
+    code_p, out_p, _ = run_cmd(["passwd", "-S", username], ignore_errors=True)
+    return code_p == 0 and len(out_p.split()) >= 2 and out_p.split()[1] == "L"
+
+def _ensure_system_user_unlocked(username, user_rec=None, force_chage=False):
+    """Reliably unlock an OS user even if double-locked (!!), empty-hash locked (!), or PAM-faillocked."""
+    code_u, _, _ = run_cmd(["usermod", "-U", username], ignore_errors=True)
+    if code_u != 0 or _is_system_user_locked(username):
+        run_cmd(["usermod", "-U", username], ignore_errors=True)
+        if _is_system_user_locked(username) and user_rec and user_rec.get("password"):
+            run_cmd(["chpasswd"], input_data=f"{username}:{user_rec['password']}\n", ignore_errors=True)
+    if force_chage and user_rec is not None and not _is_user_expired(user_rec.get("expire_date")):
+        exp_val = user_rec.get("expire_date") or "Never"
+        run_cmd(["chage", "-E", ("-1" if exp_val == "Never" else exp_val), username], ignore_errors=True)
+    if DB_FILE == "/etc/kabuti-autoscript/users.db" and (
+        os.path.exists("/usr/sbin/faillock") or os.path.exists("/sbin/faillock")
+    ):
+        run_cmd(["faillock", "--user", username, "--reset"], ignore_errors=True)
 
 def _validate_password(pwd):
     s = str(pwd or "")
@@ -454,7 +545,7 @@ def get_dropbear_sessions(allowed_usernames=None):
             pass
 
     if any(p not in cached for p in active_starts):
-        jc, jout, _ = run_cmd(["journalctl", "-u", "dropbear", "--no-pager", "-n", "600", "-o", "cat"], ignore_errors=True)
+        jc, jout, _ = run_cmd(["journalctl", "-u", "dropbear", "--no-pager", "-n", "1500", "-o", "cat"], ignore_errors=True)
         if jc == 0 and jout:
             for jline in jout.splitlines():
                 m = DROPBEAR_AUTH_RE.search(jline)
@@ -881,14 +972,15 @@ def _ingest_cli_sync_events_locked(st):
                 ts = int(time.time())
             if action == "upsert":
                 prev = int(st["user_updated_at"].get(un, 0))
-                st["user_updated_at"][un] = max(prev, ts)
-                if ts >= int(st["tombstones"].get(un, 0)):
+                new_ts = max(ts, prev + 1)
+                st["user_updated_at"][un] = new_ts
+                if new_ts >= int(st["tombstones"].get(un, 0)):
                     st["tombstones"].pop(un, None)
                 changed = True
             elif action == "delete":
+                prev_u = int(st["user_updated_at"].pop(un, 0))
                 prev_t = int(st["tombstones"].get(un, 0))
-                st["tombstones"][un] = max(prev_t, ts)
-                st["user_updated_at"].pop(un, None)
+                st["tombstones"][un] = max(ts, prev_u + 1, prev_t + 1)
                 changed = True
     except Exception:
         pass
@@ -1038,16 +1130,25 @@ def apply_sync_operations(upserts=None, deletes=None, tombstones=None):
     updated_count = 0
     deleted_count = 0
 
+    with sync_state_lock:
+        st_snapshot = _load_sync_state_locked()
+        local_updated_at = {k: int(v or 0) for k, v in st_snapshot.get("user_updated_at", {}).items()}
+        local_tombstones = {k: int(v or 0) for k, v in st_snapshot.get("tombstones", {}).items()}
+
     with db_lock:
         current_users = read_db()
         by_name = {u["username"]: u for u in current_users}
         existing_names = set(by_name.keys())
 
-        # 1. Process deletions (only delete accounts currently managed in users.db)
+        # 1. Process deletions (only delete accounts currently managed in users.db and not newer locally)
         deleted_set = set()
         for raw_un in deletes:
             un = str(raw_un or "").strip()
             if not un or un in PROTECTED_SYSTEM_USERS or un not in existing_names:
+                continue
+            tomb_ts = int(tombstones.get(un, 0) or 0)
+            local_u_ts = int(local_updated_at.get(un, 0) or 0)
+            if tomb_ts > 0 and local_u_ts > tomb_ts:
                 continue
             force_delete_system_user(un)
             remove_user_artifacts(un)
@@ -1056,7 +1157,7 @@ def apply_sync_operations(upserts=None, deletes=None, tombstones=None):
             by_name.pop(un, None)
             deleted_count += 1
 
-        # 2. Process upserts (creates & updates)
+        # 2. Process upserts (creates & updates, rejecting stale timestamps)
         upserted_timestamps = {}
         today = datetime.now().date()
         for item in upserts:
@@ -1064,6 +1165,15 @@ def apply_sync_operations(upserts=None, deletes=None, tombstones=None):
                 continue
             un = str(item.get("username", "")).strip()
             if not _is_safe_os_account_for_sync(un, existing_names):
+                continue
+            raw_upd_ts = item.get("updated_at")
+            has_upd_ts = raw_upd_ts is not None
+            upd_ts = int(raw_upd_ts or time.time())
+            local_u_ts = int(local_updated_at.get(un, 0) or 0)
+            local_t_ts = int(local_tombstones.get(un, 0) or 0)
+            if un in existing_names and has_upd_ts and upd_ts < local_u_ts:
+                continue
+            if un not in existing_names and has_upd_ts and local_t_ts > 0 and upd_ts <= local_t_ts:
                 continue
             try:
                 pwd_val = _validate_password(item.get("password", ""))
@@ -1080,7 +1190,6 @@ def apply_sync_operations(upserts=None, deletes=None, tombstones=None):
             acct_type = str(item.get("account_type", "web") or "web").replace(":", "")[:24]
             owner_val = str(item.get("owner", "admin") or "admin").replace(":", "")[:32]
             admin_locked = bool(item.get("admin_locked", False))
-            upd_ts = int(item.get("updated_at") or time.time())
 
             new_rec = {
                 "username": un,
@@ -1130,17 +1239,18 @@ def apply_sync_operations(upserts=None, deletes=None, tombstones=None):
                         with open(os.path.join(BW_DIR, f"{un}.admin_locked"), "w", encoding="utf-8") as f:
                             f.write("1\n")
                         run_cmd(["usermod", "-L", un], ignore_errors=True)
+                        kill_dropbear_sessions_for_user(un)
                         run_cmd(["killall", "-u", un, "-9"], ignore_errors=True)
                     else:
                         _safe_remove(os.path.join(BW_DIR, f"{un}.admin_locked"))
-                        is_exp = False
-                        if exp_val != "Never":
-                            try:
-                                is_exp = datetime.strptime(exp_val, "%Y-%m-%d").date() < today
-                            except ValueError:
-                                pass
-                        if not is_exp and not _is_bw_locked(un) and not _is_strike_locked(un):
-                            run_cmd(["usermod", "-U", un], ignore_errors=True)
+                        is_exp = _is_user_expired(exp_val, today)
+                        if (
+                            not is_exp
+                            and not _is_reseller_locked(un)
+                            and not _is_bw_locked(un)
+                            and not _is_strike_locked(un)
+                        ):
+                            _ensure_system_user_unlocked(un, new_rec)
                     by_name[un] = new_rec
                     updated_count += 1
 
@@ -1204,8 +1314,6 @@ def _fetch_remote_sync_snapshot(node, local_ts):
     if code == 200 and isinstance(data, dict) and isinstance(data.get("users"), list):
         rem_ts = int(data.get("server_ts") or local_ts)
         offset = local_ts - rem_ts
-        if abs(offset) <= 2:
-            offset = 0
         norm_users = []
         for u in data["users"]:
             if not isinstance(u, dict) or not u.get("username"):
@@ -1259,174 +1367,185 @@ def _fetch_remote_sync_snapshot(node, local_ts):
 
 def sync_all_nodes(force=False):
     if not sync_run_lock.acquire(blocking=force):
+        _sync_pending.set()
         st = get_sync_status()
         return {"success": True, "skipped": True, "summary": "Sync already in progress", **st}
     try:
-        local_snap = get_local_sync_snapshot()
-        if not force and not local_snap["sync_enabled"]:
-            return {"success": True, "skipped": True, "nodes": [], "summary": "Auto-sync is paused"}
-        nodes = [n for n in load_nodes() if n.get("enabled", True)]
-        if not nodes:
-            return {"success": True, "nodes": [], "summary": "No remote nodes configured"}
+        last_result = {"success": True, "nodes": [], "summary": "No remote nodes configured"}
+        for _pass in range(2):
+            _sync_pending.clear()
+            pre_snap = get_local_sync_snapshot()
+            if not force and not pre_snap["sync_enabled"]:
+                return {"success": True, "skipped": True, "nodes": [], "summary": "Auto-sync is paused"}
+            nodes = [n for n in load_nodes() if n.get("enabled", True)]
+            if not nodes:
+                return {"success": True, "nodes": [], "summary": "No remote nodes configured"}
 
-        local_ts = local_snap["server_ts"]
-        with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as ex:
-            fetched = list(ex.map(lambda n: _fetch_remote_sync_snapshot(n, local_ts), nodes))
+            local_ts = pre_snap["server_ts"]
+            with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as ex:
+                fetched = list(ex.map(lambda n: _fetch_remote_sync_snapshot(n, local_ts), nodes))
 
-        online_snaps = []
-        node_reports = []
-        for item in fetched:
-            if not item.get("ok"):
-                node_reports.append({"id": item["id"], "ok": False, "error": item.get("error", "Offline"), "created": 0, "updated": 0, "deleted": 0})
-                continue
-            if item.get("node_uuid") and item["node_uuid"] == local_snap["node_uuid"]:
-                node_reports.append({"id": item["id"], "ok": True, "skipped": "self", "created": 0, "updated": 0, "deleted": 0})
-                continue
-            online_snaps.append(item)
+            # Re-read local snapshot AFTER remote HTTP calls so local edits/unlocks made mid-flight always win!
+            local_snap = get_local_sync_snapshot()
 
-        if not online_snaps:
-            summary = f"0/{len(nodes)} node(s) reachable"
+            online_snaps = []
+            node_reports = []
+            for item in fetched:
+                if not item.get("ok"):
+                    node_reports.append({"id": item["id"], "ok": False, "error": item.get("error", "Offline"), "created": 0, "updated": 0, "deleted": 0})
+                    continue
+                if item.get("node_uuid") and item["node_uuid"] == local_snap["node_uuid"]:
+                    node_reports.append({"id": item["id"], "ok": True, "skipped": "self", "created": 0, "updated": 0, "deleted": 0})
+                    continue
+                online_snaps.append(item)
+
+            if not online_snaps:
+                summary = f"0/{len(nodes)} node(s) reachable"
+                with sync_state_lock:
+                    st = _load_sync_state_locked()
+                    st["last_sync_ts"] = int(time.time())
+                    st["last_sync_summary"] = summary
+                    _save_sync_state_locked(st)
+                return {"success": True, "nodes": node_reports, "summary": summary}
+
+            # Merge tombstones across Local + all online nodes
+            merged_tombstones = dict(local_snap["tombstones"])
+            for rsnap in online_snaps:
+                for un, ts_val in rsnap["tombstones"].items():
+                    if un not in PROTECTED_SYSTEM_USERS:
+                        merged_tombstones[un] = max(int(merged_tombstones.get(un, 0)), int(ts_val))
+
+            # Merge users across Local + all online nodes (Last-Write-Wins, ties favor Local)
+            candidates = {}
+            all_sources = [("local", local_snap["users"])] + [(rs["id"], rs["users"]) for rs in online_snaps]
+            for src_id, ulist in all_sources:
+                is_local = 1 if src_id == "local" else 0
+                for u in ulist:
+                    un = u["username"]
+                    if un in PROTECTED_SYSTEM_USERS:
+                        continue
+                    rank = (int(u.get("updated_at", 1)), is_local)
+                    prev = candidates.get(un)
+                    if prev is None or rank > prev[0]:
+                        candidates[un] = (rank, u)
+
+            desired_users = {}
+            for un, (rank, best_u) in candidates.items():
+                best_ts = rank[0]
+                tomb_ts = int(merged_tombstones.get(un, 0))
+                if tomb_ts > best_ts:
+                    continue
+                merged_tombstones.pop(un, None)
+                desired_users[un] = best_u
+
+            # Apply diff to Local first
+            local_map = {u["username"]: u for u in local_snap["users"]}
+            local_upserts = [u for un, u in desired_users.items() if un not in local_map or _user_sync_differs(local_map[un], u)]
+            local_deletes = [un for un in local_map if un not in desired_users]
+            local_res = apply_sync_operations(local_upserts, local_deletes, merged_tombstones)
+            total_created = local_res["created"]
+            total_updated = local_res["updated"]
+            total_deleted = local_res["deleted"]
+
+            # Apply diff to each online remote node
+            for rsnap in online_snaps:
+                node = rsnap["node"]
+                nid = rsnap["id"]
+                rem_map = {u["username"]: u for u in rsnap["users"]}
+                rem_upserts = [u for un, u in desired_users.items() if un not in rem_map or _user_sync_differs(rem_map[un], u)]
+                rem_deletes = [un for un in rem_map if un not in desired_users]
+                rem_tombs = rsnap["tombstones"]
+                has_new_tombs = any(int(rem_tombs.get(k, 0)) < int(v) for k, v in merged_tombstones.items())
+
+                if not rem_upserts and not rem_deletes and not has_new_tombs:
+                    node_reports.append({"id": nid, "ok": True, "created": 0, "updated": 0, "deleted": 0})
+                    continue
+
+                if rsnap["supports_sync_api"]:
+                    rc, rresp = remote_node_request(
+                        node,
+                        "POST",
+                        "/api/sync/apply",
+                        {"upserts": rem_upserts, "deletes": rem_deletes, "tombstones": merged_tombstones},
+                        timeout=15,
+                    )
+                    if rc == 200 and isinstance(rresp, dict):
+                        c_n = int(rresp.get("created", 0))
+                        u_n = int(rresp.get("updated", 0))
+                        d_n = int(rresp.get("deleted", 0))
+                        total_created += c_n
+                        total_updated += u_n
+                        total_deleted += d_n
+                        node_reports.append({"id": nid, "ok": True, "created": c_n, "updated": u_n, "deleted": d_n})
+                    else:
+                        err_m = rresp.get("error", f"HTTP {rc}") if isinstance(rresp, dict) else f"HTTP {rc}"
+                        node_reports.append({"id": nid, "ok": False, "error": err_m, "created": 0, "updated": 0, "deleted": 0})
+                else:
+                    c_n = u_n = d_n = 0
+                    today_d = datetime.now().date()
+                    for un in rem_deletes:
+                        rc, _ = remote_node_request(node, "DELETE", f"/api/users/{un}", timeout=10)
+                        if rc == 200:
+                            d_n += 1
+                    for u in rem_upserts:
+                        un = u["username"]
+                        days_left = 30
+                        if u.get("expire_date") and u["expire_date"] != "Never":
+                            try:
+                                exp_d = datetime.strptime(u["expire_date"], "%Y-%m-%d").date()
+                                days_left = max(1, min(3650, (exp_d - today_d).days))
+                            except ValueError:
+                                days_left = 30
+                        if un not in rem_map:
+                            rc, _ = remote_node_request(node, "POST", "/api/users", {
+                                "username": un,
+                                "password": u["password"],
+                                "days": days_left,
+                                "conn_limit": u["conn_limit"],
+                                "bandwidth_gb": u["bandwidth_gb"],
+                                "daily_bandwidth_gb": u["daily_bandwidth_gb"],
+                            }, timeout=10)
+                            if rc == 200:
+                                c_n += 1
+                        else:
+                            rc, _ = remote_node_request(node, "PUT", f"/api/users/{un}", {
+                                "password": u["password"],
+                                "days": days_left,
+                                "conn_limit": u["conn_limit"],
+                                "bandwidth_gb": u["bandwidth_gb"],
+                                "daily_bandwidth_gb": u["daily_bandwidth_gb"],
+                            }, timeout=10)
+                            if rc == 200:
+                                u_n += 1
+                    total_created += c_n
+                    total_updated += u_n
+                    total_deleted += d_n
+                    node_reports.append({"id": nid, "ok": True, "created": c_n, "updated": u_n, "deleted": d_n})
+
+            ok_nodes = sum(1 for r in node_reports if r.get("ok"))
+            summary = f"Synced {ok_nodes}/{len(nodes)} node(s) (+{total_created} created, ~{total_updated} updated, -{total_deleted} deleted)"
             with sync_state_lock:
                 st = _load_sync_state_locked()
                 st["last_sync_ts"] = int(time.time())
                 st["last_sync_summary"] = summary
                 _save_sync_state_locked(st)
-            return {"success": True, "nodes": node_reports, "summary": summary}
-
-        # Merge tombstones across Local + all online nodes
-        merged_tombstones = dict(local_snap["tombstones"])
-        for rsnap in online_snaps:
-            for un, ts_val in rsnap["tombstones"].items():
-                if un not in PROTECTED_SYSTEM_USERS:
-                    merged_tombstones[un] = max(int(merged_tombstones.get(un, 0)), int(ts_val))
-
-        # Merge users across Local + all online nodes (Last-Write-Wins, ties favor Local)
-        candidates = {}
-        all_sources = [("local", local_snap["users"])] + [(rs["id"], rs["users"]) for rs in online_snaps]
-        for src_id, ulist in all_sources:
-            is_local = 1 if src_id == "local" else 0
-            for u in ulist:
-                un = u["username"]
-                if un in PROTECTED_SYSTEM_USERS:
-                    continue
-                rank = (int(u.get("updated_at", 1)), is_local)
-                prev = candidates.get(un)
-                if prev is None or rank > prev[0]:
-                    candidates[un] = (rank, u)
-
-        desired_users = {}
-        for un, (rank, best_u) in candidates.items():
-            best_ts = rank[0]
-            tomb_ts = int(merged_tombstones.get(un, 0))
-            if tomb_ts > best_ts:
-                continue
-            merged_tombstones.pop(un, None)
-            desired_users[un] = best_u
-
-        # Apply diff to Local first
-        local_map = {u["username"]: u for u in local_snap["users"]}
-        local_upserts = [u for un, u in desired_users.items() if un not in local_map or _user_sync_differs(local_map[un], u)]
-        local_deletes = [un for un in local_map if un not in desired_users]
-        local_res = apply_sync_operations(local_upserts, local_deletes, merged_tombstones)
-        total_created = local_res["created"]
-        total_updated = local_res["updated"]
-        total_deleted = local_res["deleted"]
-
-        # Apply diff to each online remote node
-        for rsnap in online_snaps:
-            node = rsnap["node"]
-            nid = rsnap["id"]
-            rem_map = {u["username"]: u for u in rsnap["users"]}
-            rem_upserts = [u for un, u in desired_users.items() if un not in rem_map or _user_sync_differs(rem_map[un], u)]
-            rem_deletes = [un for un in rem_map if un not in desired_users]
-            rem_tombs = rsnap["tombstones"]
-            has_new_tombs = any(int(rem_tombs.get(k, 0)) < int(v) for k, v in merged_tombstones.items())
-
-            if not rem_upserts and not rem_deletes and not has_new_tombs:
-                node_reports.append({"id": nid, "ok": True, "created": 0, "updated": 0, "deleted": 0})
-                continue
-
-            if rsnap["supports_sync_api"]:
-                rc, rresp = remote_node_request(
-                    node,
-                    "POST",
-                    "/api/sync/apply",
-                    {"upserts": rem_upserts, "deletes": rem_deletes, "tombstones": merged_tombstones},
-                    timeout=15,
-                )
-                if rc == 200 and isinstance(rresp, dict):
-                    c_n = int(rresp.get("created", 0))
-                    u_n = int(rresp.get("updated", 0))
-                    d_n = int(rresp.get("deleted", 0))
-                    total_created += c_n
-                    total_updated += u_n
-                    total_deleted += d_n
-                    node_reports.append({"id": nid, "ok": True, "created": c_n, "updated": u_n, "deleted": d_n})
-                else:
-                    err_m = rresp.get("error", f"HTTP {rc}") if isinstance(rresp, dict) else f"HTTP {rc}"
-                    node_reports.append({"id": nid, "ok": False, "error": err_m, "created": 0, "updated": 0, "deleted": 0})
-            else:
-                c_n = u_n = d_n = 0
-                today_d = datetime.now().date()
-                for un in rem_deletes:
-                    rc, _ = remote_node_request(node, "DELETE", f"/api/users/{un}", timeout=10)
-                    if rc == 200:
-                        d_n += 1
-                for u in rem_upserts:
-                    un = u["username"]
-                    days_left = 30
-                    if u.get("expire_date") and u["expire_date"] != "Never":
-                        try:
-                            exp_d = datetime.strptime(u["expire_date"], "%Y-%m-%d").date()
-                            days_left = max(1, min(3650, (exp_d - today_d).days))
-                        except ValueError:
-                            days_left = 30
-                    if un not in rem_map:
-                        rc, _ = remote_node_request(node, "POST", "/api/users", {
-                            "username": un,
-                            "password": u["password"],
-                            "days": days_left,
-                            "conn_limit": u["conn_limit"],
-                            "bandwidth_gb": u["bandwidth_gb"],
-                            "daily_bandwidth_gb": u["daily_bandwidth_gb"],
-                        }, timeout=10)
-                        if rc == 200:
-                            c_n += 1
-                    else:
-                        rc, _ = remote_node_request(node, "PUT", f"/api/users/{un}", {
-                            "password": u["password"],
-                            "days": days_left,
-                            "conn_limit": u["conn_limit"],
-                            "bandwidth_gb": u["bandwidth_gb"],
-                            "daily_bandwidth_gb": u["daily_bandwidth_gb"],
-                        }, timeout=10)
-                        if rc == 200:
-                            u_n += 1
-                total_created += c_n
-                total_updated += u_n
-                total_deleted += d_n
-                node_reports.append({"id": nid, "ok": True, "created": c_n, "updated": u_n, "deleted": d_n})
-
-        ok_nodes = sum(1 for r in node_reports if r.get("ok"))
-        summary = f"Synced {ok_nodes}/{len(nodes)} node(s) (+{total_created} created, ~{total_updated} updated, -{total_deleted} deleted)"
-        with sync_state_lock:
-            st = _load_sync_state_locked()
-            st["last_sync_ts"] = int(time.time())
-            st["last_sync_summary"] = summary
-            _save_sync_state_locked(st)
-        return {
-            "success": True,
-            "local": local_res,
-            "nodes": node_reports,
-            "total_shared_users": len(desired_users),
-            "summary": summary,
-        }
+            last_result = {
+                "success": True,
+                "local": local_res,
+                "nodes": node_reports,
+                "total_shared_users": len(desired_users),
+                "summary": summary,
+            }
+            if not _sync_pending.is_set():
+                break
+        return last_result
     finally:
         sync_run_lock.release()
 
 def trigger_sync_async():
     if not os.path.exists(NODES_FILE):
         return
+    _sync_pending.set()
     def _worker():
         time.sleep(0.25)
         try:
@@ -1452,7 +1571,7 @@ def _background_sync_loop():
 # --- STRIKE SYSTEM ---
 def get_strike_config():
     cfg = {
-        "STRIKE_ENABLED": "1",
+        "STRIKE_ENABLED": "0",
         "STRIKE_WINDOW_MIN": "60",
         "STRIKE_TEMP_LOCK_MIN": "15",
         "STRIKE_BAN_THRESHOLD": "3",
@@ -1870,6 +1989,8 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             self.handle_post_users_bulk(body, session)
         elif path == "/api/users/trial":
             self.handle_post_trial_user(body, session)
+        elif path == "/api/users/cleanup-expired":
+            self.handle_cleanup_expired_users(session)
         elif path.startswith("/api/users/") and path.endswith("/lock"):
             parts = path.split("/")
             if len(parts) < 5 or not parts[3]:
@@ -2277,19 +2398,29 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         expired_count = 0
         expiring_soon_count = 0
         locked_count = 0
+        sys_states = _get_system_account_states([u["username"] for u in users])
         for u in users:
             un = u["username"]
-            if _is_bw_locked(un):
-                locked_count += 1
-            try:
-                if u["expire_date"] != "Never" and u["expire_date"]:
-                    exp_date = datetime.strptime(u["expire_date"], "%Y-%m-%d").date()
-                    if exp_date < today:
-                        expired_count += 1
-                    elif (exp_date - today).days <= 3:
-                        expiring_soon_count += 1
-            except ValueError:
-                pass
+            is_exp = _is_user_expired(u.get("expire_date"), today)
+            if is_exp:
+                expired_count += 1
+            else:
+                try:
+                    if u["expire_date"] != "Never" and u["expire_date"]:
+                        exp_date = datetime.strptime(u["expire_date"], "%Y-%m-%d").date()
+                        if (exp_date - today).days <= 3:
+                            expiring_soon_count += 1
+                except ValueError:
+                    pass
+                os_locked = sys_states.get(un, {}).get("os_locked", False)
+                if (
+                    os_locked
+                    or _is_admin_locked(un)
+                    or _is_reseller_locked(un)
+                    or _is_bw_locked(un)
+                    or _is_strike_locked(un)
+                ):
+                    locked_count += 1
 
         # Admin sees everything
         proxy_info = get_proxy_health()
@@ -2375,55 +2506,98 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         if session.get("role") == "reseller":
             users = [u for u in users if u.get("owner") == session["username"]]
 
-        # Efficient batch online session lookup
+        # Efficient batch online session & system account state lookup (zero 2*N subprocess storm)
         all_usernames = set(u["username"] for u in users)
         online_pids = get_online_sessions_for_users(all_usernames)
+        sys_states = _get_system_account_states(all_usernames)
 
         result = []
+        today = datetime.now().date()
         strike_win_min = get_strike_config()["window_min"]
         for u in users:
             un = u["username"]
             total_bw = read_file_int(f"{BW_DIR}/{un}.usage")
             daily_bw = read_file_int(f"{BW_DIR}/{un}.daily_usage")
-            
-            code, out, _ = run_cmd(["passwd", "-S", un])
-            is_locked = False
-            if code == 0 and len(out.split()) >= 2:
-                is_locked = (out.split()[1] == "L")
-                
-            code2, _, _ = run_cmd(["id", un])
-            exists_on_system = (code2 == 0)
-            
-            is_expired = False
-            try:
-                if u["expire_date"] != "Never" and u["expire_date"]:
-                    exp_date = datetime.strptime(u["expire_date"], "%Y-%m-%d").date()
-                    is_expired = exp_date < datetime.now().date()
-            except ValueError:
-                pass
-            
+
+            sys_st = sys_states.get(un, {"exists": False, "os_locked": False})
+            os_locked = bool(sys_st["os_locked"])
+            exists_on_system = bool(sys_st["exists"])
+            is_expired = _is_user_expired(u.get("expire_date"), today)
+
             online_count = len(online_pids.get(un, set()))
             st_info = get_user_strike_state(un, strike_win_min)
-            
+
+            admin_locked = _is_admin_locked(un)
+            reseller_locked = _is_reseller_locked(un)
+            bw_locked = os.path.exists(os.path.join(BW_DIR, f"{un}.bw_locked"))
+            daily_locked = os.path.exists(os.path.join(BW_DIR, f"{un}.daily_locked"))
+            conn_locked = os.path.exists(os.path.join(BW_DIR, f"{un}.conn_locked"))
+            strike_banned = bool(st_info["strike_banned"])
+            strike_until = int(st_info["strike_until"])
+
+            is_locked = bool(
+                os_locked
+                or admin_locked
+                or reseller_locked
+                or bw_locked
+                or daily_locked
+                or conn_locked
+                or strike_banned
+                or (strike_until > 0)
+            )
+
+            bw_gb = float(u.get("bandwidth_gb", 0) or 0)
+            dbw_gb = float(u.get("daily_bandwidth_gb", 0) or 0)
+            if is_expired:
+                lock_reason = "expired"
+            elif admin_locked:
+                lock_reason = "admin"
+            elif reseller_locked:
+                lock_reason = "reseller"
+            elif strike_banned:
+                lock_reason = "strike_ban"
+            elif strike_until > 0:
+                lock_reason = "strike_temp"
+            elif bw_locked:
+                lock_reason = "bw"
+            elif daily_locked:
+                lock_reason = "daily_bw"
+            elif conn_locked:
+                lock_reason = "conn"
+            elif os_locked:
+                if bw_gb > 0 and total_bw >= int(bw_gb * 1073741824):
+                    lock_reason = "bw"
+                elif dbw_gb > 0 and daily_bw >= int(dbw_gb * 1073741824):
+                    lock_reason = "daily_bw"
+                else:
+                    lock_reason = "system"
+            else:
+                lock_reason = ""
+
             u_ext = dict(u)
             u_ext["total_used_bytes"] = total_bw
             u_ext["daily_used_bytes"] = daily_bw
             u_ext["is_locked"] = is_locked
+            u_ext["lock_reason"] = lock_reason
+            u_ext["admin_locked"] = admin_locked
+            u_ext["reseller_locked"] = reseller_locked
+            u_ext["bw_locked"] = bw_locked
+            u_ext["daily_locked"] = daily_locked
             u_ext["is_expired"] = is_expired
             u_ext["is_online"] = online_count > 0
             u_ext["online_sessions"] = online_count
             u_ext["exists_on_system"] = exists_on_system
             u_ext["strikes"] = st_info["strikes"]
-            u_ext["strike_until"] = st_info["strike_until"]
-            u_ext["strike_banned"] = st_info["strike_banned"]
-            
+            u_ext["strike_until"] = strike_until
+            u_ext["strike_banned"] = strike_banned
+
             result.append(u_ext)
-            
+
         self.send_json(200, {"users": result})
 
     def _create_user(self, un, pwd, days, conn, bw, dbw, acct_type="web", owner="admin"):
-        if not re.match(r'^[a-zA-Z0-9_]{3,32}$', un):
-            raise ValueError("Invalid username (3-32 chars: letters, numbers, underscore)")
+        if not re.match(r'^[a-zA-Z0-9_]{3,32}$', un) or un in PROTECTED_SYSTEM_USERS:
+            raise ValueError("Invalid or reserved username (3-32 chars: letters, numbers, underscore)")
         pwd = _validate_password(pwd)
         days, conn, bw, dbw, _ = _validate_limits(days=days, conn=conn, bw=bw, dbw=dbw)
             
@@ -2646,6 +2820,8 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": str(e)})
 
     def handle_put_user(self, username, body, session):
+        if username in PROTECTED_SYSTEM_USERS:
+            return self.send_json(400, {"error": "Protected system user"})
         if not self._check_user_ownership(username, session):
             return self.send_json(403, {"error": "Access denied"})
 
@@ -2677,6 +2853,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 return self.send_json(404, {"error": "User not found"})
                 
             u = users[idx]
+            prev_conn = int(u.get("conn_limit", 1) or 1)
             
             if new_pwd is not None:
                 u["password"] = new_pwd
@@ -2686,7 +2863,12 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 u["expire_date"] = calculate_expire_date(new_days)
                 run_cmd(["chage", "-E", u["expire_date"], username])
                 
+            conn_increased = False
             if new_conn is not None:
+                if new_conn > prev_conn:
+                    conn_increased = True
+                    for ext in ("conn_locked", "strikes", "strike_until", "strike_banned"):
+                        _safe_remove(os.path.join(BW_DIR, f"{username}.{ext}"))
                 u["conn_limit"] = new_conn
                 
             if new_bw is not None:
@@ -2701,8 +2883,15 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 if new_dbw == 0 or d_used_b < int(new_dbw * 1073741824):
                     _safe_remove(os.path.join(BW_DIR, f"{username}.daily_locked"))
 
-            if (new_bw is not None or new_dbw is not None or new_days is not None) and not _is_admin_locked(username) and not _is_bw_locked(username) and not _is_strike_locked(username):
-                run_cmd(["usermod", "-U", username], ignore_errors=True)
+            if (
+                (new_bw is not None or new_dbw is not None or new_days is not None or conn_increased)
+                and not _is_user_expired(u.get("expire_date"))
+                and not _is_admin_locked(username)
+                and not _is_reseller_locked(username)
+                and not _is_bw_locked(username)
+                and not _is_strike_locked(username)
+            ):
+                _ensure_system_user_unlocked(username, u)
 
             lines = []
             if os.path.exists(DB_FILE):
@@ -2724,8 +2913,12 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         self.send_json(200, u)
 
     def handle_delete_user(self, username, session):
+        if username in PROTECTED_SYSTEM_USERS:
+            return self.send_json(400, {"error": "Protected system user"})
         if not self._check_user_ownership(username, session):
             return self.send_json(403, {"error": "Access denied"})
+        if not any(u["username"] == username for u in read_db()):
+            return self.send_json(404, {"error": "User not found"})
 
         force_delete_system_user(username)
         
@@ -2742,9 +2935,50 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         
         self.send_json(200, {"success": True})
 
+    def handle_cleanup_expired_users(self, session):
+        today = datetime.now().date()
+        is_admin = session.get("role") == "admin"
+        owner_name = session.get("username", "")
+        users = read_db()
+        expired_names = [
+            u["username"]
+            for u in users
+            if u["username"] not in PROTECTED_SYSTEM_USERS
+            and (is_admin or u.get("owner") == owner_name)
+            and _is_user_expired(u.get("expire_date"), today)
+        ]
+        if not expired_names:
+            return self.send_json(200, {"success": True, "deleted": [], "count": 0})
+
+        for un in expired_names:
+            force_delete_system_user(un)
+            remove_user_artifacts(un)
+
+        expired_set = set(expired_names)
+        with db_lock:
+            if os.path.exists(DB_FILE):
+                with open(DB_FILE, "r", encoding="utf-8") as f:
+                    lines = f.readlines()
+                _write_db_lines_atomic([
+                    line for line in lines
+                    if not (line.strip() and not line.strip().startswith("#") and line.strip().split(":", 1)[0] in expired_set)
+                ])
+
+        log_audit(owner_name, "users_cleanup_expired", detail=f"count={len(expired_names)}", ip=self._client_ip())
+        record_user_sync_delete(expired_names)
+        refresh_ssh_banner_config()
+        self.send_json(200, {"success": True, "deleted": expired_names, "count": len(expired_names)})
+
     def handle_user_action(self, username, action, body=None, session=None):
+        if username in PROTECTED_SYSTEM_USERS:
+            return self.send_json(400, {"error": "Protected system user"})
         if not self._check_user_ownership(username, session):
             return self.send_json(403, {"error": "Access denied"})
+
+        users_snapshot = read_db()
+        target_u = next((x for x in users_snapshot if x["username"] == username), None)
+        if not target_u:
+            return self.send_json(404, {"error": "User not found"})
 
         if action == "lock":
             os.makedirs(BW_DIR, exist_ok=True)
@@ -2758,18 +2992,51 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
             self.send_json(200, {"success": True})
             
         elif action == "unlock":
-            run_cmd(["usermod", "-U", username])
-            for ext in ("admin_locked", "bw_locked", "conn_locked", "daily_locked", "strike_until", "strike_banned"):
+            if _is_user_expired(target_u.get("expire_date")):
+                return self.send_json(400, {
+                    "error": f"Account '{username}' expired on {target_u['expire_date']}. Renew the account to unlock it.",
+                    "expired": True,
+                    "expire_date": target_u["expire_date"],
+                })
+            os.makedirs(BW_DIR, exist_ok=True)
+            had_bw_lock = os.path.exists(os.path.join(BW_DIR, f"{username}.bw_locked"))
+            had_daily_lock = os.path.exists(os.path.join(BW_DIR, f"{username}.daily_locked"))
+            used_b = read_file_int(os.path.join(BW_DIR, f"{username}.usage"), 0)
+            daily_b = read_file_int(os.path.join(BW_DIR, f"{username}.daily_usage"), 0)
+            bw_gb = float(target_u.get("bandwidth_gb", 0) or 0)
+            dbw_gb = float(target_u.get("daily_bandwidth_gb", 0) or 0)
+            bw_reset = False
+            daily_bw_reset = False
+            if bw_gb > 0 and (had_bw_lock or used_b >= int(bw_gb * 1073741824)):
+                with open(os.path.join(BW_DIR, f"{username}.usage"), "w", encoding="utf-8") as f:
+                    f.write("0")
+                bw_reset = True
+            if dbw_gb > 0 and (had_daily_lock or daily_b >= int(dbw_gb * 1073741824)):
+                with open(os.path.join(BW_DIR, f"{username}.daily_usage"), "w", encoding="utf-8") as f:
+                    f.write("0")
+                daily_bw_reset = True
+
+            for ext in (
+                "admin_locked", "reseller_locked", "bw_locked", "conn_locked",
+                "daily_locked", "strikes", "strike_until", "strike_banned",
+            ):
                 _safe_remove(os.path.join(BW_DIR, f"{username}.{ext}"))
-            log_audit(session.get("username", ""), "user_unlock", target=username, ip=self._client_ip())
+            _ensure_system_user_unlocked(username, target_u, force_chage=True)
+            detail = "bw_reset" if (bw_reset or daily_bw_reset) else ""
+            log_audit(session.get("username", ""), "user_unlock", target=username, detail=detail, ip=self._client_ip())
             record_user_sync_upsert(username)
-            self.send_json(200, {"success": True})
+            self.send_json(200, {"success": True, "bw_reset": bw_reset, "daily_bw_reset": daily_bw_reset})
 
         elif action == "reset-strikes":
             for ext in ("strikes", "strike_until", "strike_banned"):
                 _safe_remove(os.path.join(BW_DIR, f"{username}.{ext}"))
-            if not _is_admin_locked(username) and not _is_bw_locked(username):
-                run_cmd(["usermod", "-U", username], ignore_errors=True)
+            if (
+                not _is_user_expired(target_u.get("expire_date"))
+                and not _is_admin_locked(username)
+                and not _is_reseller_locked(username)
+                and not _is_bw_locked(username)
+            ):
+                _ensure_system_user_unlocked(username, target_u)
             log_audit(session.get("username", ""), "user_reset_strikes", target=username, ip=self._client_ip())
             self.send_json(200, {"success": True})
             
@@ -2778,6 +3045,8 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 days, _, _, _, _ = _validate_limits(days=body.get("days", 30) if body else 30)
             except Exception as e:
                 return self.send_json(400, {"error": str(e)})
+            reset_bw = bool(body.get("reset_bandwidth", False)) if body else False
+            do_unlock = bool(body.get("unlock", False)) if body else False
 
             # Check credit balance before modifying DB
             if session and session.get("role") == "reseller":
@@ -2797,8 +3066,42 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     return self.send_json(404, {"error": "User not found"})
                 u["expire_date"] = calculate_expire_date(days, base_date_str=u.get("expire_date"))
                 run_cmd(["chage", "-E", u["expire_date"], username])
-                if not _is_admin_locked(username) and not _is_bw_locked(username) and not _is_strike_locked(username):
-                    run_cmd(["usermod", "-U", username], ignore_errors=True)
+                os.makedirs(BW_DIR, exist_ok=True)
+                if reset_bw:
+                    with open(os.path.join(BW_DIR, f"{username}.usage"), "w", encoding="utf-8") as f:
+                        f.write("0")
+                    with open(os.path.join(BW_DIR, f"{username}.daily_usage"), "w", encoding="utf-8") as f:
+                        f.write("0")
+                    for ext in ("bw_locked", "conn_locked", "daily_locked"):
+                        _safe_remove(os.path.join(BW_DIR, f"{username}.{ext}"))
+                if do_unlock:
+                    bw_gb = float(u.get("bandwidth_gb", 0) or 0)
+                    dbw_gb = float(u.get("daily_bandwidth_gb", 0) or 0)
+                    if bw_gb > 0 and (
+                        os.path.exists(os.path.join(BW_DIR, f"{username}.bw_locked"))
+                        or read_file_int(os.path.join(BW_DIR, f"{username}.usage"), 0) >= int(bw_gb * 1073741824)
+                    ):
+                        with open(os.path.join(BW_DIR, f"{username}.usage"), "w", encoding="utf-8") as f:
+                            f.write("0")
+                    if dbw_gb > 0 and (
+                        os.path.exists(os.path.join(BW_DIR, f"{username}.daily_locked"))
+                        or read_file_int(os.path.join(BW_DIR, f"{username}.daily_usage"), 0) >= int(dbw_gb * 1073741824)
+                    ):
+                        with open(os.path.join(BW_DIR, f"{username}.daily_usage"), "w", encoding="utf-8") as f:
+                            f.write("0")
+                    for ext in (
+                        "admin_locked", "reseller_locked", "bw_locked", "conn_locked",
+                        "daily_locked", "strikes", "strike_until", "strike_banned",
+                    ):
+                        _safe_remove(os.path.join(BW_DIR, f"{username}.{ext}"))
+
+                if (
+                    not _is_admin_locked(username)
+                    and not _is_reseller_locked(username)
+                    and not _is_bw_locked(username)
+                    and not _is_strike_locked(username)
+                ):
+                    _ensure_system_user_unlocked(username, u)
                 
                 lines = []
                 if os.path.exists(DB_FILE):
@@ -2814,7 +3117,7 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                     r["credits"] = max(0, r.get("credits", 0) - cost)
                     write_resellers(resellers)
 
-            log_audit(session.get("username", ""), "user_renew", target=username, detail=f"days={days},exp={u['expire_date']}", ip=self._client_ip())
+            log_audit(session.get("username", ""), "user_renew", target=username, detail=f"days={days},exp={u['expire_date']},unlock={do_unlock},rbw={reset_bw}", ip=self._client_ip())
             record_user_sync_upsert(username)
             self.send_json(200, {"success": True, "expire_date": u["expire_date"]})
 
@@ -2844,8 +3147,13 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
                 f.write("0")
             for ext in ("bw_locked", "conn_locked", "daily_locked"):
                 _safe_remove(os.path.join(BW_DIR, f"{username}.{ext}"))
-            if not _is_admin_locked(username) and not _is_strike_locked(username):
-                run_cmd(["usermod", "-U", username], ignore_errors=True)
+            if (
+                not _is_user_expired(target_u.get("expire_date"))
+                and not _is_admin_locked(username)
+                and not _is_reseller_locked(username)
+                and not _is_strike_locked(username)
+            ):
+                _ensure_system_user_unlocked(username, target_u)
             log_audit(session.get("username", ""), "user_reset_bw", target=username, ip=self._client_ip())
             self.send_json(200, {"success": True})
             
@@ -3136,21 +3444,25 @@ class PanelAPIHandler(BaseHTTPRequestHandler):
         write_resellers(resellers)
 
         # Lock/unlock all SSH users owned by this reseller
+        os.makedirs(BW_DIR, exist_ok=True)
         users = read_db()
         owned = [u for u in users if u.get("owner") == username]
         today = datetime.now().date()
         for u in owned:
             un = u["username"]
             if now_enabled:
-                is_exp = False
-                try:
-                    if u.get("expire_date") and u["expire_date"] != "Never":
-                        is_exp = datetime.strptime(u["expire_date"], "%Y-%m-%d").date() < today
-                except ValueError:
-                    pass
-                if not is_exp and not _is_bw_locked(un) and not _is_strike_locked(un):
-                    run_cmd(["usermod", "-U", un], ignore_errors=True)
+                _safe_remove(os.path.join(BW_DIR, f"{un}.reseller_locked"))
+                is_exp = _is_user_expired(u.get("expire_date"), today)
+                if (
+                    not is_exp
+                    and not _is_admin_locked(un)
+                    and not _is_bw_locked(un)
+                    and not _is_strike_locked(un)
+                ):
+                    _ensure_system_user_unlocked(un, u)
             else:
+                with open(os.path.join(BW_DIR, f"{un}.reseller_locked"), "w", encoding="utf-8") as f:
+                    f.write("1\n")
                 run_cmd(["usermod", "-L", un], ignore_errors=True)
                 kill_dropbear_sessions_for_user(un)
                 run_cmd(["killall", "-u", un, "-9"], ignore_errors=True)

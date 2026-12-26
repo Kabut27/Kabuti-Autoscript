@@ -27,15 +27,16 @@ Generate or rotate an API key via CLI (`menu → [21] → [6]`) or Web Panel (`S
 | `POST` | `/api/logout` | Any | Invalidate active session cookie |
 | `GET` | `/api/me` | Any | Current user/role info |
 | `GET` | `/api/dashboard` | Any | Stats, RAM/Disk/CPU, expiry counts, services |
-| `GET` | `/api/users` | Any | List managed SSH users (includes `strikes`, `strike_until`, `strike_banned`) |
+| `GET` | `/api/users` | Any | List managed SSH users (includes `lock_reason`, `admin_locked`, `reseller_locked`, `bw_locked`, `daily_locked`, `strikes`, `strike_until`, `strike_banned`) |
 | `POST` | `/api/users` | Any | Create SSH user (`username`, `password`, `days`, `conn_limit`, `bandwidth_gb`, `daily_bandwidth_gb`) |
-| `POST` | `/api/users/bulk` | Any | Bulk create users |
+| `POST` | `/api/users/bulk` | Any | Bulk create users (`prefix`, `count`, `days`, `conn_limit`, `bandwidth_gb`, `daily_bandwidth_gb`) |
 | `POST` | `/api/users/trial` | Any | Create self-destructing trial (`hours`, `conn_limit`, `bandwidth_gb`) |
+| `POST` | `/api/users/cleanup-expired` | Any | Delete all expired SSH accounts (scoped to owned users for resellers) |
 | `PUT` | `/api/users/{username}` | Any | Update password, expiry days, limits |
 | `DELETE` | `/api/users/{username}` | Any | Delete user |
-| `POST` | `/api/users/{username}/lock` | Any | Lock account |
-| `POST` | `/api/users/{username}/unlock` | Any | Unlock account |
-| `POST` | `/api/users/{username}/renew` | Any | Renew expiry (`{"days": 30}`) |
+| `POST` | `/api/users/{username}/lock` | Any | Lock account and terminate active SSH/Dropbear sessions |
+| `POST` | `/api/users/{username}/unlock` | Any | Unlock non-expired account, clear all lock/strike markers, and auto-reset exceeded BW quota (returns `400 {"expired": true}` if expired) |
+| `POST` | `/api/users/{username}/renew` | Any | Renew expiry (`{"days": 30, "unlock": true, "reset_bandwidth": false}`) |
 | `POST` | `/api/users/{username}/reset-bandwidth` | Any | Reset usage counters and unlock BW flags |
 | `POST` | `/api/users/{username}/reset-strikes` | Any | Clear strikes, temp-lock, and auto-ban flags (unlocks unless BW-locked) |
 | `POST` | `/api/users/{username}/kick` | Any | Kick all sessions or specific `{"pid": 12345}` without locking |

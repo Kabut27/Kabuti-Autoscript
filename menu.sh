@@ -500,7 +500,7 @@ _sync_dropbear_session_map() {
                     db_cached_ips["$l_pid"]="$l_ip"
                 fi
             fi
-        done < <(journalctl -u dropbear --no-pager -n 600 -o cat 2>/dev/null)
+        done < <(journalctl -u dropbear --no-pager -n 1500 -o cat 2>/dev/null)
 
         db_map_tmp="${DROPBEAR_SESSION_MAP}.tmp.$$"
         : > "$db_map_tmp" 2>/dev/null || return 0
@@ -631,6 +631,7 @@ delete_kabuti_autoscript_user_accounts() {
               "$BANDWIDTH_DIR/${username}.daily_usage" \
               "$BANDWIDTH_DIR/${username}.bw_locked" \
               "$BANDWIDTH_DIR/${username}.admin_locked" \
+              "$BANDWIDTH_DIR/${username}.reseller_locked" \
               "$BANDWIDTH_DIR/${username}.conn_locked" \
               "$BANDWIDTH_DIR/${username}.daily_locked" \
               "$BANDWIDTH_DIR/${username}.strikes" \
@@ -835,7 +836,7 @@ setup_limiter_service() {
     # Combined limiter + bandwidth monitoring
     cat > "$LIMITER_SCRIPT" << 'EOF'
 #!/bin/bash
-# Kabuti Autoscript limiter version 2026-12-26.1
+# Kabuti Autoscript limiter version 2026-12-26.2
 DB_FILE="/etc/kabuti-autoscript/users.db"
 BW_DIR="/etc/kabuti-autoscript/bandwidth"
 PID_DIR="$BW_DIR/pidtrack"
@@ -850,7 +851,7 @@ mkdir -p "$BW_DIR" "$PID_DIR"
 shopt -s nullglob
 
 # Persist per-PID I/O snapshots across scan cycles to tell dead/half-open mobile
-# reconnect ghosts (0 traffic in last scan) apart from active multi-login sharing.
+# reconnect ghosts apart from genuine multi-device concurrent sharing.
 declare -A prev_pid_io=()
 
 read_pid_io() {
@@ -904,14 +905,24 @@ kill_user_sessions() {
     done
 }
 
-# Excess sessions are killed immediately every scan cycle. No account locking.
+# Excess sessions are evicted oldest-first every scan cycle; optional strike system is opt-in.
 
 while true; do
     if [[ ! -s "$DB_FILE" ]]; then
         sleep "$SCAN_INTERVAL"
         continue
     fi
-    
+
+    # Load opt-in strike rules (disabled by default unless explicitly enabled in strikes.conf)
+    STRIKE_ENABLED=0; STRIKE_WINDOW_MIN=60; STRIKE_TEMP_LOCK_MIN=15; STRIKE_BAN_THRESHOLD=3
+    if [[ -f "$STRIKES_CONF" ]]; then
+        # shellcheck disable=SC1090
+        source "$STRIKES_CONF"
+    fi
+    [[ "$STRIKE_WINDOW_MIN" =~ ^[0-9]+$ ]] || STRIKE_WINDOW_MIN=60
+    [[ "$STRIKE_TEMP_LOCK_MIN" =~ ^[0-9]+$ ]] || STRIKE_TEMP_LOCK_MIN=15
+    [[ "$STRIKE_BAN_THRESHOLD" =~ ^[0-9]+$ ]] || STRIKE_BAN_THRESHOLD=3
+
     # Daily reset logic
     today=$(date +%Y-%m-%d)
     if [[ ! -f "$BW_DIR/current_date" ]]; then
@@ -919,13 +930,13 @@ while true; do
     fi
     saved_date=$(cat "$BW_DIR/current_date" 2>/dev/null || echo "$today")
     if [[ "$today" != "$saved_date" ]]; then
-        # New day! Reset daily usage and unlock users locked due to daily limit
+        # New day! Reset daily usage and unlock users locked solely due to daily limit
         rm -f "$BW_DIR/"*.daily_usage 2>/dev/null
         for locked_file in "$BW_DIR/"*.daily_locked; do
             [[ -f "$locked_file" ]] || continue
             locked_user=$(basename "$locked_file" .daily_locked)
             rm -f "$locked_file"
-            if [[ ! -f "$BW_DIR/${locked_user}.admin_locked" && ! -f "$BW_DIR/${locked_user}.bw_locked" && ! -f "$BW_DIR/${locked_user}.strike_banned" && ! -f "$BW_DIR/${locked_user}.strike_until" && ! -f "$BW_DIR/${locked_user}.conn_locked" ]]; then
+            if [[ ! -f "$BW_DIR/${locked_user}.admin_locked" && ! -f "$BW_DIR/${locked_user}.reseller_locked" && ! -f "$BW_DIR/${locked_user}.bw_locked" && ! -f "$BW_DIR/${locked_user}.strike_banned" && ! -f "$BW_DIR/${locked_user}.strike_until" && ! -f "$BW_DIR/${locked_user}.conn_locked" ]]; then
                 usermod -U "$locked_user" &>/dev/null
             fi
         done
@@ -942,7 +953,7 @@ while true; do
         if (( now_ts - lock_ts >= CONN_LOCK_DURATION )); then
             conn_locked_user=$(basename "$conn_lock_file" .conn_locked)
             rm -f "$conn_lock_file"
-            if [[ ! -f "$BW_DIR/${conn_locked_user}.admin_locked" && ! -f "$BW_DIR/${conn_locked_user}.bw_locked" && ! -f "$BW_DIR/${conn_locked_user}.daily_locked" && ! -f "$BW_DIR/${conn_locked_user}.strike_banned" && ! -f "$BW_DIR/${conn_locked_user}.strike_until" ]]; then
+            if [[ ! -f "$BW_DIR/${conn_locked_user}.admin_locked" && ! -f "$BW_DIR/${conn_locked_user}.reseller_locked" && ! -f "$BW_DIR/${conn_locked_user}.bw_locked" && ! -f "$BW_DIR/${conn_locked_user}.daily_locked" && ! -f "$BW_DIR/${conn_locked_user}.strike_banned" && ! -f "$BW_DIR/${conn_locked_user}.strike_until" ]]; then
                 usermod -U "$conn_locked_user" &>/dev/null
             fi
         fi
@@ -952,27 +963,30 @@ while true; do
     dynamic_banners_enabled=false
 
     # Reset associative arrays each cycle (unset first to avoid stale data)
-    unset session_pids locked_users uid_to_user loginuid_pids cur_cycle_pids
+    unset session_pids locked_users cur_cycle_pids ssh_owner_by_pid ssh_ppid_by_pid
     declare -A session_pids=()
     declare -A locked_users=()
-    declare -A uid_to_user=()
-    declare -A loginuid_pids=()
     declare -A cur_cycle_pids=()
+    declare -A ssh_owner_by_pid=()
+    declare -A ssh_ppid_by_pid=()
 
-    while IFS=: read -r username _ uid _rest; do
-        [[ -n "$username" && "$uid" =~ ^[0-9]+$ ]] && uid_to_user["$uid"]="$username"
-    done < /etc/passwd
-
-    # Method 1: process owner from ps (primary source for connection counting)
-    # sshd-session is the user-owned process on Ubuntu 24.04+ (OpenSSH 9.8+)
-    # On Ubuntu 22, the per-session sshd is user-owned instead.
-    # Either way, exactly 1 user-owned process exists per SSH session.
-    while read -r ssh_pid ssh_owner; do
-        [[ "$ssh_pid" =~ ^[0-9]+$ ]] || continue
+    # Method 1: OpenSSH user-owned sessions (deduplicate parent/child user sshd processes)
+    while read -r ssh_pid ssh_ppid ssh_owner; do
+        [[ "$ssh_pid" =~ ^[0-9]+$ && "$ssh_ppid" =~ ^[0-9]+$ ]] || continue
         if [[ -n "$ssh_owner" && "$ssh_owner" != "root" && "$ssh_owner" != "sshd" ]]; then
-            session_pids["$ssh_owner"]+="$ssh_pid "
+            ssh_owner_by_pid["$ssh_pid"]="$ssh_owner"
+            ssh_ppid_by_pid["$ssh_pid"]="$ssh_ppid"
         fi
-    done < <(ps -C sshd,sshd-session -o pid=,user= 2>/dev/null)
+    done < <(ps -C sshd,sshd-session -o pid=,ppid=,user= 2>/dev/null)
+
+    for ssh_pid in "${!ssh_owner_by_pid[@]}"; do
+        ssh_owner="${ssh_owner_by_pid[$ssh_pid]}"
+        ssh_ppid="${ssh_ppid_by_pid[$ssh_pid]:-0}"
+        if [[ -n "${ssh_owner_by_pid[$ssh_ppid]+x}" && "${ssh_owner_by_pid[$ssh_ppid]}" == "$ssh_owner" ]]; then
+            continue
+        fi
+        session_pids["$ssh_owner"]+="$ssh_pid "
+    done
 
     # Method 1b: Dropbear child sessions (forked children run as root with PPid != 1)
     unset db_active_starts db_cached_users db_cached_ips
@@ -1018,7 +1032,7 @@ while true; do
                         db_cached_ips["$l_pid"]="$l_ip"
                     fi
                 fi
-            done < <(journalctl -u dropbear --no-pager -n 600 -o cat 2>/dev/null)
+            done < <(journalctl -u dropbear --no-pager -n 1500 -o cat 2>/dev/null)
             db_map_tmp="${DROPBEAR_MAP_FILE}.tmp.$$"
             if : > "$db_map_tmp" 2>/dev/null; then
                 for db_pid in "${!db_cached_users[@]}"; do
@@ -1034,34 +1048,6 @@ while true; do
     elif [[ -f "$DROPBEAR_MAP_FILE" ]]; then
         rm -f "$DROPBEAR_MAP_FILE" 2>/dev/null
     fi
-
-    # Method 2: kernel loginuid (reliable even when sshd runs as root)
-    for p in /proc/[0-9]*/loginuid; do
-        [[ -f "$p" ]] || continue
-        login_uid=""
-        read -r login_uid < "$p" || login_uid=""
-        [[ "$login_uid" =~ ^[0-9]+$ && "$login_uid" != "4294967295" ]] || continue
-
-        session_user="${uid_to_user[$login_uid]}"
-        [[ -n "$session_user" ]] || continue
-
-        pid_dir=$(dirname "$p")
-        pid_num=$(basename "$pid_dir")
-        comm=""
-        read -r comm < "$pid_dir/comm" || comm=""
-        [[ "$comm" == "sshd" ]] || continue
-
-        ppid_val=""
-        while read -r key value; do
-            if [[ "$key" == "PPid:" ]]; then
-                ppid_val="${value:-}"
-                break
-            fi
-        done < "$pid_dir/status"
-        [[ "$ppid_val" == "1" ]] && continue
-
-        loginuid_pids["$session_user"]+="$pid_num "
-    done
 
     # Detect locked users via /etc/shadow (cheaper than passwd -Sa)
     if [[ -r /etc/shadow ]]; then
@@ -1081,7 +1067,8 @@ while true; do
 
     while IFS=: read -r user pass expiry limit bandwidth_gb daily_bandwidth_gb _extra; do
         [[ -z "$user" || "$user" == \#* ]] && continue
-        
+
+        [[ ! "$bandwidth_gb" =~ ^[0-9]+\.?[0-9]*$ ]] && bandwidth_gb=0
         [[ ! "$daily_bandwidth_gb" =~ ^[0-9]+\.?[0-9]*$ ]] && daily_bandwidth_gb=0
 
         # CRITICAL: unset before declare to reset per-user (bash declare is function-scoped)
@@ -1089,9 +1076,7 @@ while true; do
         declare -A unique_pids=()
         declare -A cur_pid_io=()
 
-        # Use ONLY ps-based session_pids for connection counting.
-        # loginuid_pids can double-count (root-owned sshd has user's loginuid on Ubuntu 24)
-        for pid in ${session_pids[$user]}; do
+        for pid in ${session_pids[$user]:-}; do
             if [[ "$pid" =~ ^[0-9]+$ ]]; then
                 unique_pids["$pid"]=1
                 cur_cycle_pids["$pid"]=1
@@ -1105,11 +1090,12 @@ while true; do
             user_locked=true
         fi
 
-        # Auto-unlock expired temporary strike locks (never overrides permanent bans/BW locks)
+        # Auto-unlock expired temporary strike locks (or if strike system was disabled)
         strike_until_file="$BW_DIR/${user}.strike_until"
-        if [[ -f "$strike_until_file" && ! -f "$BW_DIR/${user}.admin_locked" && ! -f "$BW_DIR/${user}.strike_banned" && ! -f "$BW_DIR/${user}.bw_locked" && ! -f "$BW_DIR/${user}.conn_locked" && ! -f "$BW_DIR/${user}.daily_locked" ]]; then
-            read -r s_until < "$strike_until_file"
-            if [[ "$s_until" =~ ^[0-9]+$ ]] && (( current_ts >= s_until )); then
+        if [[ -f "$strike_until_file" && ! -f "$BW_DIR/${user}.admin_locked" && ! -f "$BW_DIR/${user}.reseller_locked" && ! -f "$BW_DIR/${user}.strike_banned" && ! -f "$BW_DIR/${user}.bw_locked" && ! -f "$BW_DIR/${user}.conn_locked" && ! -f "$BW_DIR/${user}.daily_locked" ]]; then
+            s_until=0
+            read -r s_until < "$strike_until_file" 2>/dev/null || s_until=0
+            if [[ "$STRIKE_ENABLED" != "1" && "$STRIKE_ENABLED" != "true" ]] || { [[ "$s_until" =~ ^[0-9]+$ ]] && (( current_ts >= s_until )); }; then
                 rm -f "$strike_until_file"
                 usermod -U "$user" &>/dev/null
                 unset locked_users["$user"]
@@ -1118,14 +1104,29 @@ while true; do
             fi
         fi
 
+        # Enforce explicit admin / reseller locks if stray sessions remain alive
+        if [[ -f "$BW_DIR/${user}.admin_locked" || -f "$BW_DIR/${user}.reseller_locked" ]]; then
+            if ! $user_locked; then
+                usermod -L "$user" &>/dev/null
+                locked_users["$user"]=1
+                user_locked=true
+            fi
+            if (( online_count > 0 )); then
+                kill_user_sessions "$user"
+            fi
+            continue
+        fi
+
         expiry_ts=0
         if [[ "$expiry" != "Never" && -n "$expiry" && "$expiry" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
             expiry_ts=$(date -d "$expiry 23:59:59" +%s 2>/dev/null || echo 0)
             if [[ "$expiry_ts" =~ ^[0-9]+$ ]] && (( expiry_ts > 0 && expiry_ts < current_ts )); then
                 if ! $user_locked; then
                     usermod -L "$user" &>/dev/null
-                    kill_user_sessions "$user"
                     locked_users["$user"]=1
+                fi
+                if (( online_count > 0 )); then
+                    kill_user_sessions "$user"
                 fi
                 continue
             fi
@@ -1134,8 +1135,8 @@ while true; do
         [[ "$limit" =~ ^[0-9]+$ ]] || limit=1
         if (( online_count > limit )); then
             # Evict the OLDEST excess sessions and keep the NEWEST ones alive.
-            # This prevents half-open zombie sessions left behind by Android phone
-            # calls / 4G<->H+ switches from killing the user's fresh reconnection.
+            # Prevents half-open zombie sessions left behind by Android phone calls /
+            # 4G<->Wi-Fi switches or parallel tunnel sockets from killing the fresh connection.
             sorted_entries=()
             for pid in "${!unique_pids[@]}"; do
                 p_st=0
@@ -1151,64 +1152,74 @@ while true; do
             active_evicted=0
             for (( i=0; i<excess; i++ )); do
                 ep="${sorted_entries[$i]#* }"
-                is_ghost=0
+                # Count as active sharing ONLY if this older session already existed in the
+                # previous scan AND actively transferred >= 16 KB during the last 10s window.
                 if [[ -n "${prev_pid_io[$ep]+x}" ]]; then
                     ep_prev="${prev_pid_io[$ep]}"
                     ep_cur="${cur_pid_io[$ep]:-0}"
-                    if (( ep_cur >= ep_prev && ep_cur - ep_prev < 4096 )); then
-                        is_ghost=1
+                    if (( ep_cur >= ep_prev && ep_cur - ep_prev >= 16384 )); then
+                        active_evicted=$((active_evicted + 1))
                     fi
                 fi
-                (( is_ghost == 0 )) && active_evicted=$((active_evicted + 1))
                 kill -9 "$ep" &>/dev/null
                 unset unique_pids["$ep"]
                 unset prev_pid_io["$ep"]
             done
             online_count=${#unique_pids[@]}
 
-            # Smart Multi-Login Strike System (with 30s per-user cooldown).
-            # Skip strike penalties when only idle/half-open reconnect ghosts were evicted.
-            if (( active_evicted > 0 )); then
-                STRIKE_ENABLED=1; STRIKE_WINDOW_MIN=60; STRIKE_TEMP_LOCK_MIN=15; STRIKE_BAN_THRESHOLD=3
-                if [[ -f "$STRIKES_CONF" ]]; then
-                    # shellcheck disable=SC1090
-                    source "$STRIKES_CONF"
+            # Verify surviving session(s) are ALSO actively transferring >= 16 KB (rules out single-device handoffs)
+            surviving_active=0
+            for sp in "${!unique_pids[@]}"; do
+                sp_cur="${cur_pid_io[$sp]:-0}"
+                if [[ -n "${prev_pid_io[$sp]+x}" ]]; then
+                    sp_prev="${prev_pid_io[$sp]}"
+                    (( sp_cur >= sp_prev && sp_cur - sp_prev >= 16384 )) && surviving_active=$((surviving_active + 1))
+                elif (( sp_cur >= 16384 )); then
+                    surviving_active=$((surviving_active + 1))
                 fi
-                if [[ "$STRIKE_ENABLED" == "1" || "$STRIKE_ENABLED" == "true" ]]; then
-                    strike_file="$BW_DIR/${user}.strikes"
-                    cutoff=$((current_ts - STRIKE_WINDOW_MIN * 60))
-                    last_strike=0
-                    kept_strikes=()
-                    if [[ -f "$strike_file" ]]; then
-                        while read -r st_ts; do
-                            if [[ "$st_ts" =~ ^[0-9]+$ ]] && (( st_ts >= cutoff )); then
-                                kept_strikes+=("$st_ts")
-                                (( st_ts > last_strike )) && last_strike=$st_ts
-                            fi
-                        done < "$strike_file"
-                    fi
-                    if (( current_ts - last_strike >= 30 )); then
-                        kept_strikes+=("$current_ts")
-                        printf "%s\n" "${kept_strikes[@]}" > "$strike_file"
-                        s_count=${#kept_strikes[@]}
-                        if (( s_count >= STRIKE_BAN_THRESHOLD )); then
-                            usermod -L "$user" &>/dev/null
-                            kill_user_sessions "$user"
-                            touch "$BW_DIR/${user}.strike_banned"
-                            rm -f "$BW_DIR/${user}.strike_until"
-                            locked_users["$user"]=1
-                            online_count=0
-                            log_strike_event "$user" "auto_lock" "$s_count" "$STRIKE_BAN_THRESHOLD" "perm_lock_multi_login"
-                        elif (( s_count >= 2 )); then
-                            usermod -L "$user" &>/dev/null
-                            kill_user_sessions "$user"
-                            echo "$((current_ts + STRIKE_TEMP_LOCK_MIN * 60))" > "$BW_DIR/${user}.strike_until"
-                            locked_users["$user"]=1
-                            online_count=0
-                            log_strike_event "$user" "temp_lock" "$s_count" "$STRIKE_BAN_THRESHOLD" "temp_lock_${STRIKE_TEMP_LOCK_MIN}m"
-                        else
-                            log_strike_event "$user" "warn_kick" "$s_count" "$STRIKE_BAN_THRESHOLD" "excess_session_kicked"
+            done
+
+            # Opt-in Multi-Login Strike System (120s per-user cooldown, zero false positives on reconnects)
+            if (( active_evicted > 0 && surviving_active >= limit )) && [[ "$STRIKE_ENABLED" == "1" || "$STRIKE_ENABLED" == "true" ]]; then
+                strike_file="$BW_DIR/${user}.strikes"
+                cutoff=$((current_ts - STRIKE_WINDOW_MIN * 60))
+                last_strike=0
+                kept_strikes=()
+                if [[ -f "$strike_file" ]]; then
+                    while read -r st_ts; do
+                        if [[ "$st_ts" =~ ^[0-9]+$ ]] && (( st_ts >= cutoff )); then
+                            kept_strikes+=("$st_ts")
+                            (( st_ts > last_strike )) && last_strike=$st_ts
                         fi
+                    done < "$strike_file"
+                fi
+                if (( current_ts - last_strike >= 120 )); then
+                    kept_strikes+=("$current_ts")
+                    printf "%s\n" "${kept_strikes[@]}" > "$strike_file"
+                    s_count=${#kept_strikes[@]}
+                    if (( s_count >= STRIKE_BAN_THRESHOLD )); then
+                        usermod -L "$user" &>/dev/null
+                        kill_user_sessions "$user"
+                        touch "$BW_DIR/${user}.strike_banned"
+                        rm -f "$BW_DIR/${user}.strike_until"
+                        locked_users["$user"]=1
+                        user_locked=true
+                        unset unique_pids
+                        declare -A unique_pids=()
+                        online_count=0
+                        log_strike_event "$user" "auto_lock" "$s_count" "$STRIKE_BAN_THRESHOLD" "perm_lock_multi_login"
+                    elif (( s_count >= 2 )); then
+                        usermod -L "$user" &>/dev/null
+                        kill_user_sessions "$user"
+                        echo "$((current_ts + STRIKE_TEMP_LOCK_MIN * 60))" > "$BW_DIR/${user}.strike_until"
+                        locked_users["$user"]=1
+                        user_locked=true
+                        unset unique_pids
+                        declare -A unique_pids=()
+                        online_count=0
+                        log_strike_event "$user" "temp_lock" "$s_count" "$STRIKE_BAN_THRESHOLD" "temp_lock_${STRIKE_TEMP_LOCK_MIN}m"
+                    else
+                        log_strike_event "$user" "warn_kick" "$s_count" "$STRIKE_BAN_THRESHOLD" "excess_session_kicked"
                     fi
                 fi
             fi
@@ -1218,6 +1229,86 @@ while true; do
         for pid in "${!unique_pids[@]}"; do
             prev_pid_io["$pid"]="${cur_pid_io[$pid]:-0}"
         done
+
+        # Update bandwidth counters for ALL active sessions (reusing cur_pid_io without re-reading /proc)
+        usagefile="$BW_DIR/${user}.usage"
+        daily_usagefile="$BW_DIR/${user}.daily_usage"
+        accumulated=0
+        if [[ -f "$usagefile" ]]; then
+            read -r accumulated < "$usagefile" 2>/dev/null || accumulated=0
+            [[ "$accumulated" =~ ^[0-9]+$ ]] || accumulated=0
+        fi
+        daily_accumulated=0
+        if [[ -f "$daily_usagefile" ]]; then
+            read -r daily_accumulated < "$daily_usagefile" 2>/dev/null || daily_accumulated=0
+            [[ "$daily_accumulated" =~ ^[0-9]+$ ]] || daily_accumulated=0
+        fi
+
+        if (( ${#unique_pids[@]} > 0 )); then
+            delta_total=0
+            for pid in "${!unique_pids[@]}"; do
+                cur="${cur_pid_io[$pid]:-0}"
+                pidfile="$PID_DIR/${user}__${pid}.last"
+                if [[ -f "$pidfile" ]]; then
+                    prev=0
+                    read -r prev < "$pidfile" 2>/dev/null || prev=0
+                    [[ "$prev" =~ ^[0-9]+$ ]] || prev=0
+                    if (( cur >= prev )); then
+                        d=$((cur - prev))
+                    else
+                        d=$cur
+                    fi
+                    delta_total=$((delta_total + d))
+                fi
+                printf "%s\n" "$cur" > "$pidfile"
+            done
+
+            for f in "$PID_DIR/${user}__"*.last; do
+                [[ -f "$f" ]] || continue
+                fpid=${f##*__}
+                fpid=${fpid%.last}
+                [[ -d "/proc/$fpid" ]] || rm -f "$f"
+            done
+
+            if (( delta_total > 0 )) || [[ ! -f "$usagefile" ]]; then
+                accumulated=$((accumulated + delta_total))
+                printf "%s\n" "$accumulated" > "$usagefile"
+            fi
+            if (( delta_total > 0 )) || [[ ! -f "$daily_usagefile" ]]; then
+                daily_accumulated=$((daily_accumulated + delta_total))
+                printf "%s\n" "$daily_accumulated" > "$daily_usagefile"
+            fi
+
+            if [[ "$bandwidth_gb" != "0" ]] && awk "BEGIN{exit(!($bandwidth_gb > 0))}" 2>/dev/null; then
+                quota_bytes=$(awk -v g="$bandwidth_gb" 'BEGIN{printf "%.0f", g * 1073741824}')
+                if [[ "$quota_bytes" =~ ^[0-9]+$ ]] && (( quota_bytes > 0 && accumulated >= quota_bytes )); then
+                    touch "$BW_DIR/${user}.bw_locked"
+                    if ! $user_locked; then
+                        usermod -L "$user" &>/dev/null
+                        locked_users["$user"]=1
+                        user_locked=true
+                    fi
+                    kill_user_sessions "$user"
+                    online_count=0
+                fi
+            fi
+
+            if [[ "$daily_bandwidth_gb" != "0" ]] && awk "BEGIN{exit(!($daily_bandwidth_gb > 0))}" 2>/dev/null; then
+                d_quota_bytes=$(awk -v g="$daily_bandwidth_gb" 'BEGIN{printf "%.0f", g * 1073741824}')
+                if [[ "$d_quota_bytes" =~ ^[0-9]+$ ]] && (( d_quota_bytes > 0 && daily_accumulated >= d_quota_bytes )); then
+                    touch "$BW_DIR/${user}.daily_locked"
+                    if ! $user_locked; then
+                        usermod -L "$user" &>/dev/null
+                        locked_users["$user"]=1
+                        user_locked=true
+                    fi
+                    kill_user_sessions "$user"
+                    online_count=0
+                fi
+            fi
+        else
+            rm -f "$PID_DIR/${user}__"*.last 2>/dev/null
+        fi
 
         if $dynamic_banners_enabled; then
             days_left="N/A"
@@ -1238,18 +1329,12 @@ while true; do
 
             bw_info="Unlimited"
             if [[ "$bandwidth_gb" != "0" && -n "$bandwidth_gb" ]]; then
-                usagefile="$BW_DIR/${user}.usage"
-                accum_disp=0
-                if [[ -f "$usagefile" ]]; then
-                    read -r accum_disp < "$usagefile"
-                    [[ "$accum_disp" =~ ^[0-9]+$ ]] || accum_disp=0
-                fi
-                used_gb_int=$((accum_disp / 1073741824))
-                used_gb_frac=$(( (accum_disp % 1073741824) * 100 / 1073741824 ))
+                used_gb_int=$((accumulated / 1073741824))
+                used_gb_frac=$(( (accumulated % 1073741824) * 100 / 1073741824 ))
                 printf -v used_gb "%d.%02d" "$used_gb_int" "$used_gb_frac"
                 quota_b=$(awk -v g="$bandwidth_gb" 'BEGIN{printf "%.0f", g * 1073741824}')
                 [[ "$quota_b" =~ ^[0-9]+$ ]] || quota_b=0
-                remain_b=$(( quota_b - accum_disp ))
+                remain_b=$(( quota_b - accumulated ))
                 (( remain_b < 0 )) && remain_b=0
                 remain_gb_int=$((remain_b / 1073741824))
                 remain_gb_frac=$(( (remain_b % 1073741824) * 100 / 1073741824 ))
@@ -1266,18 +1351,12 @@ while true; do
             fi
             
             if [[ "$daily_bandwidth_gb" != "0" ]]; then
-                daily_usagefile="$BW_DIR/${user}.daily_usage"
-                accum_disp=0
-                if [[ -f "$daily_usagefile" ]]; then
-                    read -r accum_disp < "$daily_usagefile"
-                    [[ "$accum_disp" =~ ^[0-9]+$ ]] || accum_disp=0
-                fi
-                used_gb_int=$((accum_disp / 1073741824))
-                used_gb_frac=$(( (accum_disp % 1073741824) * 100 / 1073741824 ))
+                used_gb_int=$((daily_accumulated / 1073741824))
+                used_gb_frac=$(( (daily_accumulated % 1073741824) * 100 / 1073741824 ))
                 printf -v used_gb "%d.%02d" "$used_gb_int" "$used_gb_frac"
                 quota_b=$(awk -v g="$daily_bandwidth_gb" 'BEGIN{printf "%.0f", g * 1073741824}')
                 [[ "$quota_b" =~ ^[0-9]+$ ]] || quota_b=0
-                remain_b=$(( quota_b - accum_disp ))
+                remain_b=$(( quota_b - daily_accumulated ))
                 (( remain_b < 0 )) && remain_b=0
                 remain_gb_int=$((remain_b / 1073741824))
                 remain_gb_frac=$(( (remain_b % 1073741824) * 100 / 1073741824 ))
@@ -1288,95 +1367,6 @@ while true; do
             
             banner_content+="<font color=\"white\">🔌 <b>Sessions   :</b> $online_count/$limit</font><br><br>"
             write_banner_if_changed "$user" "$banner_content"
-        fi
-
-        [[ ( -z "$bandwidth_gb" || "$bandwidth_gb" == "0" ) && ( -z "$daily_bandwidth_gb" || "$daily_bandwidth_gb" == "0" ) ]] && continue
-
-        usagefile="$BW_DIR/${user}.usage"
-        accumulated=0
-        if [[ -f "$usagefile" ]]; then
-            read -r accumulated < "$usagefile"
-            [[ "$accumulated" =~ ^[0-9]+$ ]] || accumulated=0
-        fi
-
-        if (( ${#unique_pids[@]} == 0 )); then
-            rm -f "$PID_DIR/${user}__"*.last 2>/dev/null
-            continue
-        fi
-
-        delta_total=0
-        for pid in "${!unique_pids[@]}"; do
-            io_file="/proc/$pid/io"
-            cur=0
-            if [[ -r "$io_file" ]]; then
-                rchar=0
-                wchar=0
-                while read -r key value; do
-                    case "$key" in
-                        rchar:) rchar=${value:-0} ;;
-                        wchar:) wchar=${value:-0} ;;
-                    esac
-                done < "$io_file"
-                cur=$((rchar + wchar))
-            fi
-
-            pidfile="$PID_DIR/${user}__${pid}.last"
-            if [[ -f "$pidfile" ]]; then
-                read -r prev < "$pidfile"
-                [[ "$prev" =~ ^[0-9]+$ ]] || prev=0
-                if (( cur >= prev )); then
-                    d=$((cur - prev))
-                else
-                    d=$cur
-                fi
-                delta_total=$((delta_total + d))
-            fi
-            printf "%s\n" "$cur" > "$pidfile"
-        done
-
-        for f in "$PID_DIR/${user}__"*.last; do
-            [[ -f "$f" ]] || continue
-            fpid=${f##*__}
-            fpid=${fpid%.last}
-            [[ -d "/proc/$fpid" ]] || rm -f "$f"
-        done
-
-        new_total=$((accumulated + delta_total))
-        printf "%s\n" "$new_total" > "$usagefile"
-
-        if awk "BEGIN{exit(!($bandwidth_gb > 0))}" 2>/dev/null; then
-            quota_bytes=$(awk -v g="$bandwidth_gb" 'BEGIN{printf "%.0f", g * 1073741824}')
-            if [[ "$quota_bytes" =~ ^[0-9]+$ ]] && (( quota_bytes > 0 && new_total >= quota_bytes )); then
-                touch "$BW_DIR/${user}.bw_locked"
-                if ! $user_locked; then
-                    usermod -L "$user" &>/dev/null
-                    kill_user_sessions "$user"
-                    locked_users["$user"]=1
-                    user_locked=true
-                fi
-            fi
-        fi
-        
-        daily_usagefile="$BW_DIR/${user}.daily_usage"
-        daily_accumulated=0
-        if [[ -f "$daily_usagefile" ]]; then
-            read -r daily_accumulated < "$daily_usagefile"
-            [[ "$daily_accumulated" =~ ^[0-9]+$ ]] || daily_accumulated=0
-        fi
-        new_daily_total=$((daily_accumulated + delta_total))
-        printf "%s\n" "$new_daily_total" > "$daily_usagefile"
-        
-        if awk "BEGIN{exit(!($daily_bandwidth_gb > 0))}" 2>/dev/null; then
-            d_quota_bytes=$(awk -v g="$daily_bandwidth_gb" 'BEGIN{printf "%.0f", g * 1073741824}')
-            if [[ "$d_quota_bytes" =~ ^[0-9]+$ ]] && (( d_quota_bytes > 0 && new_daily_total >= d_quota_bytes )); then
-                touch "$BW_DIR/${user}.daily_locked"
-                if ! $user_locked; then
-                    usermod -L "$user" &>/dev/null
-                    kill_user_sessions "$user"
-                    locked_users["$user"]=1
-                    user_locked=true
-                fi
-            fi
         fi
     done < "$DB_FILE"
 
@@ -1625,7 +1615,7 @@ EOF
 }
 
 sync_runtime_components_if_needed() {
-    local limiter_marker="# Kabuti Autoscript limiter version 2026-12-26.1"
+    local limiter_marker="# Kabuti Autoscript limiter version 2026-12-26.2"
     cleanup_legacy_bandwidth_runtime
     setup_trial_cleanup_script >/dev/null 2>&1
     ensure_sshd_high_concurrency_tuning >/dev/null 2>&1
@@ -1716,6 +1706,7 @@ rm -f "$BW_DIR/${username}.usage" \
       "$BW_DIR/${username}.daily_usage" \
       "$BW_DIR/${username}.bw_locked" \
       "$BW_DIR/${username}.admin_locked" \
+      "$BW_DIR/${username}.reseller_locked" \
       "$BW_DIR/${username}.conn_locked" \
       "$BW_DIR/${username}.daily_locked" \
       "$BW_DIR/${username}.strikes" \
@@ -2360,11 +2351,20 @@ edit_user() {
                if [[ "$days" =~ ^[0-9]+$ ]] && (( days >= 1 && days <= 3650 )); then
                    local new_expire_date; new_expire_date=$(date -d "+$days days" +%Y-%m-%d); chage -E "$new_expire_date" "$username"
                    _update_db_user_line "$username" "$cur_pass" "$new_expire_date" "$cur_limit" "$cur_bw" "$cur_daily_bw"
+                   if [[ ! -f "$BANDWIDTH_DIR/${username}.admin_locked" && ! -f "$BANDWIDTH_DIR/${username}.reseller_locked" && ! -f "$BANDWIDTH_DIR/${username}.bw_locked" && ! -f "$BANDWIDTH_DIR/${username}.daily_locked" && ! -f "$BANDWIDTH_DIR/${username}.strike_banned" && ! -f "$BANDWIDTH_DIR/${username}.strike_until" ]]; then
+                       usermod -U "$username" &>/dev/null || true
+                   fi
                    echo -e "\n${C_GREEN}✅ Expiration for '$username' set to ${C_YELLOW}$new_expire_date${C_RESET}."
                else echo -e "\n${C_RED}❌ Invalid number of days (1-3650).${C_RESET}"; fi ;;
             3) read -p "Enter new simultaneous connection limit: " new_limit
                if [[ "$new_limit" =~ ^[0-9]+$ ]] && (( new_limit >= 1 && new_limit <= 100 )); then
                    _update_db_user_line "$username" "$cur_pass" "$cur_expiry" "$new_limit" "$cur_bw" "$cur_daily_bw"
+                   if [[ "$cur_limit" =~ ^[0-9]+$ ]] && (( new_limit > cur_limit )); then
+                       rm -f "$BANDWIDTH_DIR/${username}.conn_locked" "$BANDWIDTH_DIR/${username}.strikes" "$BANDWIDTH_DIR/${username}.strike_until" "$BANDWIDTH_DIR/${username}.strike_banned" 2>/dev/null
+                       if [[ ! -f "$BANDWIDTH_DIR/${username}.admin_locked" && ! -f "$BANDWIDTH_DIR/${username}.reseller_locked" && ! -f "$BANDWIDTH_DIR/${username}.bw_locked" && ! -f "$BANDWIDTH_DIR/${username}.daily_locked" ]]; then
+                           usermod -U "$username" &>/dev/null || true
+                       fi
+                   fi
                    echo -e "\n${C_GREEN}✅ Connection limit for '$username' set to ${C_YELLOW}$new_limit${C_RESET}."
                else echo -e "\n${C_RED}❌ Invalid limit (1-100).${C_RESET}"; fi ;;
             4) read -p "Enter new TOTAL bandwidth limit in GB (0 = unlimited): " new_bw
@@ -2381,7 +2381,7 @@ edit_user() {
                    new_quota_bytes=$(awk -v g="$new_bw" 'BEGIN {printf "%.0f", g * 1073741824}')
                    if [[ "$new_bw" == "0" ]] || (( used_bytes < new_quota_bytes )); then
                        rm -f "$BANDWIDTH_DIR/${username}.bw_locked"
-                       if [[ ! -f "$BANDWIDTH_DIR/${username}.daily_locked" && ! -f "$BANDWIDTH_DIR/${username}.strike_banned" && ! -f "$BANDWIDTH_DIR/${username}.strike_until" ]]; then
+                       if [[ ! -f "$BANDWIDTH_DIR/${username}.admin_locked" && ! -f "$BANDWIDTH_DIR/${username}.reseller_locked" && ! -f "$BANDWIDTH_DIR/${username}.daily_locked" && ! -f "$BANDWIDTH_DIR/${username}.strike_banned" && ! -f "$BANDWIDTH_DIR/${username}.strike_until" ]]; then
                            usermod -U "$username" &>/dev/null
                        fi
                    fi
@@ -2400,7 +2400,7 @@ edit_user() {
                    new_d_quota_bytes=$(awk -v g="$new_daily_bw" 'BEGIN {printf "%.0f", g * 1073741824}')
                    if [[ "$new_daily_bw" == "0" ]] || (( d_used_bytes < new_d_quota_bytes )); then
                        rm -f "$BANDWIDTH_DIR/${username}.daily_locked"
-                       if [[ ! -f "$BANDWIDTH_DIR/${username}.bw_locked" && ! -f "$BANDWIDTH_DIR/${username}.strike_banned" && ! -f "$BANDWIDTH_DIR/${username}.strike_until" ]]; then
+                       if [[ ! -f "$BANDWIDTH_DIR/${username}.admin_locked" && ! -f "$BANDWIDTH_DIR/${username}.reseller_locked" && ! -f "$BANDWIDTH_DIR/${username}.bw_locked" && ! -f "$BANDWIDTH_DIR/${username}.strike_banned" && ! -f "$BANDWIDTH_DIR/${username}.strike_until" ]]; then
                            usermod -U "$username" &>/dev/null
                        fi
                    fi
@@ -2409,7 +2409,7 @@ edit_user() {
                echo "0" > "$BANDWIDTH_DIR/${username}.usage"
                echo "0" > "$BANDWIDTH_DIR/${username}.daily_usage"
                rm -f "$BANDWIDTH_DIR/${username}.bw_locked" "$BANDWIDTH_DIR/${username}.daily_locked" "$BANDWIDTH_DIR/${username}.conn_locked"
-               if [[ ! -f "$BANDWIDTH_DIR/${username}.strike_banned" && ! -f "$BANDWIDTH_DIR/${username}.strike_until" ]]; then
+               if [[ ! -f "$BANDWIDTH_DIR/${username}.admin_locked" && ! -f "$BANDWIDTH_DIR/${username}.reseller_locked" && ! -f "$BANDWIDTH_DIR/${username}.strike_banned" && ! -f "$BANDWIDTH_DIR/${username}.strike_until" ]]; then
                    usermod -U "$username" &>/dev/null
                fi
                echo -e "\n${C_GREEN}✅ All bandwidth counters for '$username' have been reset to 0.${C_RESET}"
@@ -2449,22 +2449,80 @@ unlock_user() {
     _select_multi_user_interface "--- 🔓 Unlock Users (from DB) ---"
     if [[ ${#SELECTED_USERS[@]} -eq 0 || "${SELECTED_USERS[0]}" == "NO_USERS" ]]; then return; fi
     
+    local now_ts
+    printf -v now_ts '%(%s)T' -1
     echo -e "\n${C_BLUE}🔓 Unlocking selected users...${C_RESET}"
     for u in "${SELECTED_USERS[@]}"; do
         if ! id "$u" &>/dev/null; then
              echo -e " ❌ User '${C_YELLOW}$u${C_RESET}' does not exist on this system."
              continue
         fi
-        
-        if usermod -U "$u"; then
-            rm -f "$BANDWIDTH_DIR/${u}.bw_locked" \
-                  "$BANDWIDTH_DIR/${u}.admin_locked" \
-                  "$BANDWIDTH_DIR/${u}.conn_locked" \
-                  "$BANDWIDTH_DIR/${u}.daily_locked" \
-                  "$BANDWIDTH_DIR/${u}.strike_until" \
-                  "$BANDWIDTH_DIR/${u}.strike_banned" 2>/dev/null
+
+        local u_line u_pass u_exp u_lim u_bw u_dbw
+        u_line=$(awk -F: -v target="$u" '$1 == target {print; exit}' "$DB_FILE" 2>/dev/null)
+        IFS=: read -r _ u_pass u_exp u_lim u_bw u_dbw _ <<< "$u_line"
+        [[ ! "$u_bw" =~ ^[0-9]+\.?[0-9]*$ ]] && u_bw="0"
+        [[ ! "$u_dbw" =~ ^[0-9]+\.?[0-9]*$ ]] && u_dbw="0"
+
+        if [[ -n "$u_exp" && "$u_exp" != "Never" && "$u_exp" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            local u_exp_ts
+            u_exp_ts=$(date -d "$u_exp 23:59:59" +%s 2>/dev/null || echo 0)
+            if [[ "$u_exp_ts" =~ ^[0-9]+$ ]] && (( u_exp_ts > 0 && u_exp_ts < now_ts )); then
+                echo -e " ⚠️ ${C_YELLOW}$u${C_RESET} expired on ${C_RED}$u_exp${C_RESET}. Use ${C_GREEN}[3] Renew User${C_RESET} to extend and unlock."
+                continue
+            fi
+        fi
+
+        local bw_note=""
+        if [[ "$u_bw" != "0" ]]; then
+            local used_b=0 quota_b=0
+            [[ -f "$BANDWIDTH_DIR/${u}.usage" ]] && read -r used_b < "$BANDWIDTH_DIR/${u}.usage" 2>/dev/null || used_b=0
+            [[ "$used_b" =~ ^[0-9]+$ ]] || used_b=0
+            quota_b=$(awk -v g="$u_bw" 'BEGIN{printf "%.0f", g * 1073741824}')
+            if [[ -f "$BANDWIDTH_DIR/${u}.bw_locked" ]] || { [[ "$quota_b" =~ ^[0-9]+$ ]] && (( quota_b > 0 && used_b >= quota_b )); }; then
+                echo "0" > "$BANDWIDTH_DIR/${u}.usage"
+                bw_note=" (exceeded BW quota reset)"
+            fi
+        fi
+        if [[ "$u_dbw" != "0" ]]; then
+            local d_used_b=0 d_quota_b=0
+            [[ -f "$BANDWIDTH_DIR/${u}.daily_usage" ]] && read -r d_used_b < "$BANDWIDTH_DIR/${u}.daily_usage" 2>/dev/null || d_used_b=0
+            [[ "$d_used_b" =~ ^[0-9]+$ ]] || d_used_b=0
+            d_quota_b=$(awk -v g="$u_dbw" 'BEGIN{printf "%.0f", g * 1073741824}')
+            if [[ -f "$BANDWIDTH_DIR/${u}.daily_locked" ]] || { [[ "$d_quota_b" =~ ^[0-9]+$ ]] && (( d_quota_b > 0 && d_used_b >= d_quota_b )); }; then
+                echo "0" > "$BANDWIDTH_DIR/${u}.daily_usage"
+                bw_note=" (exceeded daily BW reset)"
+            fi
+        fi
+
+        rm -f "$BANDWIDTH_DIR/${u}.bw_locked" \
+              "$BANDWIDTH_DIR/${u}.admin_locked" \
+              "$BANDWIDTH_DIR/${u}.reseller_locked" \
+              "$BANDWIDTH_DIR/${u}.conn_locked" \
+              "$BANDWIDTH_DIR/${u}.daily_locked" \
+              "$BANDWIDTH_DIR/${u}.strikes" \
+              "$BANDWIDTH_DIR/${u}.strike_until" \
+              "$BANDWIDTH_DIR/${u}.strike_banned" 2>/dev/null
+
+        usermod -U "$u" &>/dev/null || true
+        if passwd -S "$u" 2>/dev/null | grep -q " L "; then
+            usermod -U "$u" &>/dev/null || true
+            if passwd -S "$u" 2>/dev/null | grep -q " L " && [[ -n "$u_pass" ]]; then
+                echo "$u:$u_pass" | chpasswd &>/dev/null || true
+            fi
+        fi
+        if [[ -n "$u_exp" ]]; then
+            if [[ "$u_exp" == "Never" ]]; then
+                chage -E -1 "$u" &>/dev/null || true
+            else
+                chage -E "$u_exp" "$u" &>/dev/null || true
+            fi
+        fi
+        command -v faillock &>/dev/null && faillock --user "$u" --reset &>/dev/null || true
+
+        if ! passwd -S "$u" 2>/dev/null | grep -q " L "; then
             _record_sync_event "upsert" "$u"
-            echo -e " ✅ ${C_YELLOW}$u${C_RESET} unlocked."
+            echo -e " ✅ ${C_YELLOW}$u${C_RESET} unlocked${bw_note}."
         else
             echo -e " ❌ Failed to unlock ${C_YELLOW}$u${C_RESET}."
         fi
@@ -2629,7 +2687,7 @@ renew_user() {
         fi
         chage -E "$new_expire_date" "$u" &>/dev/null || true
         _update_db_user_line "$u" "$pass" "$new_expire_date" "$limit" "$bw" "$dbw"
-        if [[ ! -f "$BANDWIDTH_DIR/${u}.bw_locked" && ! -f "$BANDWIDTH_DIR/${u}.daily_locked" && ! -f "$BANDWIDTH_DIR/${u}.strike_banned" && ! -f "$BANDWIDTH_DIR/${u}.strike_until" ]]; then
+        if [[ ! -f "$BANDWIDTH_DIR/${u}.admin_locked" && ! -f "$BANDWIDTH_DIR/${u}.reseller_locked" && ! -f "$BANDWIDTH_DIR/${u}.bw_locked" && ! -f "$BANDWIDTH_DIR/${u}.daily_locked" && ! -f "$BANDWIDTH_DIR/${u}.strike_banned" && ! -f "$BANDWIDTH_DIR/${u}.strike_until" ]]; then
             usermod -U "$u" &>/dev/null || true
         fi
         echo -e " ✅ ${C_YELLOW}$u${C_RESET} renewed until ${C_GREEN}${new_expire_date}${C_RESET}."
@@ -7500,7 +7558,7 @@ PYEOF
 strike_system_menu() {
     while true; do
         clear; show_banner
-        local STRIKE_ENABLED=1 STRIKE_WINDOW_MIN=60 STRIKE_TEMP_LOCK_MIN=15 STRIKE_BAN_THRESHOLD=3
+        local STRIKE_ENABLED=0 STRIKE_WINDOW_MIN=60 STRIKE_TEMP_LOCK_MIN=15 STRIKE_BAN_THRESHOLD=3
         if [[ -f "$STRIKES_CONF_FILE" ]]; then
             # shellcheck disable=SC1090
             source "$STRIKES_CONF_FILE"
@@ -7560,7 +7618,7 @@ EOF
                 read -r -p "Username to reset strikes: " rs_u
                 if [[ -n "$rs_u" ]] && db_has_user "$rs_u"; then
                     rm -f "$BANDWIDTH_DIR/${rs_u}.strikes" "$BANDWIDTH_DIR/${rs_u}.strike_until" "$BANDWIDTH_DIR/${rs_u}.strike_banned"
-                    if [[ ! -f "$BANDWIDTH_DIR/${rs_u}.bw_locked" && ! -f "$BANDWIDTH_DIR/${rs_u}.daily_locked" && ! -f "$BANDWIDTH_DIR/${rs_u}.conn_locked" ]]; then
+                    if [[ ! -f "$BANDWIDTH_DIR/${rs_u}.admin_locked" && ! -f "$BANDWIDTH_DIR/${rs_u}.reseller_locked" && ! -f "$BANDWIDTH_DIR/${rs_u}.bw_locked" && ! -f "$BANDWIDTH_DIR/${rs_u}.daily_locked" && ! -f "$BANDWIDTH_DIR/${rs_u}.conn_locked" ]]; then
                         usermod -U "$rs_u" &>/dev/null || true
                     fi
                     echo -e "${C_GREEN}Strikes cleared for '$rs_u'.${C_RESET}"

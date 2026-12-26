@@ -524,6 +524,156 @@ class PanelAPITests(unittest.TestCase):
         self.assertIn("px_user1", {u["username"] for u in P.read_db()})
         self.assertEqual(rem.users["px_user1"]["password"], "reborn_pw")
 
+    def test_unlock_clears_strikes_and_resets_exceeded_bandwidth_without_wiping_normal_usage(self):
+        # Case A: alice exceeded 10 GB quota and has 3 strikes -> unlock resets exceeded BW and clears .strikes
+        with open(os.path.join(P.BW_DIR, "alice.usage"), "w", encoding="utf-8") as f:
+            f.write(str(12 * 1073741824))
+        with open(os.path.join(P.BW_DIR, "alice.bw_locked"), "w", encoding="utf-8") as f:
+            f.write("1\n")
+        now = int(time.time())
+        with open(os.path.join(P.BW_DIR, "alice.strikes"), "w", encoding="utf-8") as f:
+            f.write(f"{now - 60}\n{now - 30}\n{now - 5}\n")
+        with open(os.path.join(P.BW_DIR, "alice.strike_banned"), "w", encoding="utf-8") as f:
+            f.write("1\n")
+
+        st, ul1, _ = self.req("POST", "/api/users/alice/unlock", {})
+        self.assertEqual(st, 200, ul1)
+        self.assertTrue(ul1["bw_reset"])
+        self.assertEqual(P.read_file_int(os.path.join(P.BW_DIR, "alice.usage")), 0)
+        self.assertFalse(os.path.exists(os.path.join(P.BW_DIR, "alice.strikes")))
+        self.assertFalse(os.path.exists(os.path.join(P.BW_DIR, "alice.strike_banned")))
+        self.assertFalse(os.path.exists(os.path.join(P.BW_DIR, "alice.bw_locked")))
+
+        # Case B: alice used 3 GB (< 10 GB) and was manually admin-locked -> unlock preserves 3 GB usage
+        three_gb = 3 * 1073741824
+        with open(os.path.join(P.BW_DIR, "alice.usage"), "w", encoding="utf-8") as f:
+            f.write(str(three_gb))
+        st, _, _ = self.req("POST", "/api/users/alice/lock", {})
+        self.assertEqual(st, 200)
+
+        st, ulist, _ = self.req("GET", "/api/users")
+        self.assertEqual(st, 200)
+        alice_view = next(u for u in ulist["users"] if u["username"] == "alice")
+        self.assertTrue(alice_view["is_locked"])
+        self.assertEqual(alice_view["lock_reason"], "admin")
+
+        st, ul2, _ = self.req("POST", "/api/users/alice/unlock", {})
+        self.assertEqual(st, 200, ul2)
+        self.assertFalse(ul2["bw_reset"])
+        self.assertEqual(P.read_file_int(os.path.join(P.BW_DIR, "alice.usage")), three_gb)
+
+        st, ulist2, _ = self.req("GET", "/api/users")
+        alice_view2 = next(u for u in ulist2["users"] if u["username"] == "alice")
+        self.assertFalse(alice_view2["is_locked"])
+        self.assertEqual(alice_view2["lock_reason"], "")
+
+    def test_unlock_expired_account_rejected_and_renew_unlocks_atomically(self):
+        with open(P.DB_FILE, "a", encoding="utf-8") as f:
+            f.write("bob:bobpw:2020-01-01:1:5:0:web:admin\n")
+        with open(os.path.join(P.BW_DIR, "bob.admin_locked"), "w", encoding="utf-8") as f:
+            f.write("1\n")
+        with open(os.path.join(P.BW_DIR, "bob.strikes"), "w", encoding="utf-8") as f:
+            f.write(f"{int(time.time())}\n")
+        with open(os.path.join(P.BW_DIR, "bob.usage"), "w", encoding="utf-8") as f:
+            f.write(str(6 * 1073741824))
+
+        # Direct unlock on expired account must return 400 expired=True so limiter doesn't re-lock 10s later
+        st, err, _ = self.req("POST", "/api/users/bob/unlock", {})
+        self.assertEqual(st, 400, err)
+        self.assertTrue(err.get("expired"))
+
+        # Renewing with unlock=True clears locks/strikes and resets exceeded BW in one step
+        self.mock_run_cmd.reset_mock()
+        st, ren, _ = self.req("POST", "/api/users/bob/renew", {"days": 30, "unlock": True, "reset_bandwidth": True})
+        self.assertEqual(st, 200, ren)
+        self.assertFalse(os.path.exists(os.path.join(P.BW_DIR, "bob.admin_locked")))
+        self.assertFalse(os.path.exists(os.path.join(P.BW_DIR, "bob.strikes")))
+        self.assertEqual(P.read_file_int(os.path.join(P.BW_DIR, "bob.usage")), 0)
+        called_cmds = [c.args[0] for c in self.mock_run_cmd.call_args_list]
+        self.assertIn(["usermod", "-U", "bob"], called_cmds)
+
+    def test_stale_sync_upsert_never_relocks_recently_unlocked_user(self):
+        # Lock alice, capture snapshot timestamp t_locked, then unlock alice (advancing timestamp to t_unlocked > t_locked)
+        st, _, _ = self.req("POST", "/api/users/alice/lock", {})
+        self.assertEqual(st, 200)
+        snap_locked = P.get_local_sync_snapshot()
+        locked_entry = next(u for u in snap_locked["users"] if u["username"] == "alice")
+        self.assertTrue(locked_entry["admin_locked"])
+
+        st, _, _ = self.req("POST", "/api/users/alice/unlock", {})
+        self.assertEqual(st, 200)
+        snap_unlocked = P.get_local_sync_snapshot()
+        unlocked_entry = next(u for u in snap_unlocked["users"] if u["username"] == "alice")
+        self.assertFalse(unlocked_entry["admin_locked"])
+        self.assertGreater(unlocked_entry["updated_at"], locked_entry["updated_at"])
+
+        # Simulate an in-flight stale /api/sync/apply arriving with the older locked_entry
+        st, res, _ = self.req("POST", "/api/sync/apply", {"upserts": [locked_entry], "deletes": [], "tombstones": {}})
+        self.assertEqual(st, 200, res)
+        self.assertEqual(res["updated"], 0)
+        self.assertFalse(P._is_admin_locked("alice"))
+
+        # CLI sync event logged within the same wall-clock second must still advance updated_at monotonically
+        with open(P.SYNC_EVENTS_LOG, "a", encoding="utf-8") as f:
+            f.write(f"upsert\talice\t{unlocked_entry['updated_at']}\n")
+        snap_after_cli = P.get_local_sync_snapshot()
+        after_cli_entry = next(u for u in snap_after_cli["users"] if u["username"] == "alice")
+        self.assertGreater(after_cli_entry["updated_at"], unlocked_entry["updated_at"])
+
+    def test_reseller_disable_uses_reseller_locked_without_clobbering_admin_lock(self):
+        st, _, _ = self.req(
+            "POST",
+            "/api/resellers",
+            {"username": "res1", "password": "res1pw", "type": "quota", "days": 30, "max_users": 10},
+        )
+        self.assertEqual(st, 200)
+        with open(P.DB_FILE, "a", encoding="utf-8") as f:
+            f.write("u_norm:pw1:2028-05-01:1:10:0:web:res1\n")
+            f.write("u_adm:pw2:2028-05-01:1:10:0:web:res1\n")
+
+        # Admin explicitly locks u_adm
+        st, _, _ = self.req("POST", "/api/users/u_adm/lock", {})
+        self.assertEqual(st, 200)
+
+        # Disable reseller res1 -> both owned users get .reseller_locked
+        st, tog1, _ = self.req("POST", "/api/resellers/res1/toggle", {})
+        self.assertEqual(st, 200, tog1)
+        self.assertFalse(tog1["enabled"])
+        self.assertTrue(P._is_reseller_locked("u_norm"))
+        self.assertTrue(P._is_reseller_locked("u_adm"))
+
+        # Resetting bandwidth on u_norm while reseller is disabled must NOT unlock u_norm
+        self.mock_run_cmd.reset_mock()
+        st, _, _ = self.req("POST", "/api/users/u_norm/reset-bandwidth", {})
+        self.assertEqual(st, 200)
+        called_cmds = [c.args[0] for c in self.mock_run_cmd.call_args_list]
+        self.assertNotIn(["usermod", "-U", "u_norm"], called_cmds)
+
+        # Re-enabling reseller res1 unlocks u_norm, but MUST NOT unlock admin-locked u_adm
+        self.mock_run_cmd.reset_mock()
+        st, tog2, _ = self.req("POST", "/api/resellers/res1/toggle", {})
+        self.assertEqual(st, 200, tog2)
+        self.assertTrue(tog2["enabled"])
+        self.assertFalse(P._is_reseller_locked("u_norm"))
+        called_cmds2 = [c.args[0] for c in self.mock_run_cmd.call_args_list]
+        self.assertIn(["usermod", "-U", "u_norm"], called_cmds2)
+        self.assertNotIn(["usermod", "-U", "u_adm"], called_cmds2)
+
+    def test_cleanup_expired_endpoint_deletes_only_expired_users_and_records_tombstones(self):
+        with open(P.DB_FILE, "a", encoding="utf-8") as f:
+            f.write("exp_one:pw1:2021-02-01:1:0:0:web:admin\n")
+            f.write("exp_two:pw2:2022-03-15:1:0:0:web:admin\n")
+
+        st, res, _ = self.req("POST", "/api/users/cleanup-expired", {})
+        self.assertEqual(st, 200, res)
+        self.assertEqual(res["count"], 2)
+        self.assertEqual(set(res["deleted"]), {"exp_one", "exp_two"})
+        remaining = {u["username"] for u in P.read_db()}
+        self.assertEqual(remaining, {"alice"})
+        tombs = P.get_local_sync_snapshot()["tombstones"]
+        self.assertIn("exp_one", tombs)
+        self.assertIn("exp_two", tombs)
+
 
 if __name__ == "__main__":
     unittest.main()
