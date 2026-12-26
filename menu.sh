@@ -72,6 +72,7 @@ KABUTIPROXY_BINARY="/usr/local/bin/kabutiproxy"
 KABUTIPROXY_CONFIG_FILE="$DB_DIR/kabutiproxy_config.conf"
 DROPBEAR_SERVICE_FILE="/etc/systemd/system/dropbear.service"
 DROPBEAR_CONFIG_FILE="$DB_DIR/dropbear.conf"
+DROPBEAR_BANNER_FILE="$DB_DIR/dropbear_banner"
 DROPBEAR_SESSION_MAP="/run/kabuti-dropbear-sessions.map"
 LIMITER_SCRIPT="/usr/local/bin/kabuti-autoscript-limiter.sh"
 LIMITER_SERVICE="/etc/systemd/system/kabuti-autoscript-limiter.service"
@@ -1481,14 +1482,133 @@ EOF
     systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
 }
 
-ensure_dropbear_mobile_keepalive() {
-    if [[ -f "$DROPBEAR_SERVICE_FILE" ]] && grep -q -- ' -K 60 ' "$DROPBEAR_SERVICE_FILE" 2>/dev/null; then
-        sed -i 's/ -K 60 / -K 20 /g' "$DROPBEAR_SERVICE_FILE" 2>/dev/null || true
-        systemctl daemon-reload &>/dev/null || true
-        if systemctl is-active --quiet dropbear 2>/dev/null; then
-            systemctl restart dropbear --no-block &>/dev/null || true
-        fi
+_build_dropbear_banner_file() {
+    local src="${1:-$SSH_BANNER_FILE}"
+    local dst="${2:-$DROPBEAR_BANNER_FILE}"
+    DROPBEAR_BANNER_TRUNCATED=0
+    if [[ ! -s "$src" ]]; then
+        rm -f "$dst" 2>/dev/null || true
+        return 1
     fi
+    mkdir -p "$DB_DIR" 2>/dev/null || true
+    local sz
+    sz=$(wc -c < "$src" 2>/dev/null | tr -d '[:space:]')
+    [[ "$sz" =~ ^[0-9]+$ ]] || sz=0
+    if (( sz <= 2000 )); then
+        cp -f "$src" "$dst"
+        chmod 644 "$dst" 2>/dev/null || true
+        return 0
+    fi
+    # Dropbear enforces compile-time MAX_BANNER_SIZE=2000 bytes (exits/drops banner if larger).
+    # Compact whitespace/CRLF first, then trim safely on UTF-8/line boundaries <= 1980 bytes.
+    DROPBEAR_BANNER_TRUNCATED=1
+    if command -v python3 &>/dev/null; then
+        python3 - "$src" "$dst" <<'PYBANNER'
+import re, sys
+src, dst = sys.argv[1], sys.argv[2]
+raw = open(src, "rb").read().decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+lines = [ln.rstrip() for ln in raw.split("\n")]
+compact = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip() + "\n"
+b = compact.encode("utf-8")
+if len(b) > 1980:
+    out_lines = []
+    used = 0
+    for ln in compact.split("\n"):
+        piece = (ln + "\n").encode("utf-8")
+        if used + len(piece) > 1980:
+            if not out_lines:
+                cut = piece[:1980]
+                while cut and (cut[-1] & 0xC0) == 0x80:
+                    cut = cut[:-1]
+                out_lines.append(cut.decode("utf-8", errors="ignore"))
+            break
+        out_lines.append(ln)
+        used += len(piece)
+    b = ("\n".join(out_lines).rstrip() + "\n").encode("utf-8")[:1980]
+with open(dst, "wb") as f:
+    f.write(b)
+PYBANNER
+    else
+        head -c 1980 "$src" > "$dst"
+    fi
+    chmod 644 "$dst" 2>/dev/null || true
+    return 0
+}
+
+_sync_dropbear_banner() {
+    local force_restart="${1:-}"
+    [[ -f "$DROPBEAR_SERVICE_FILE" ]] || return 0
+
+    local dropbear_bin
+    dropbear_bin=$(command -v dropbear || echo "/usr/sbin/dropbear")
+    [[ -x "$dropbear_bin" ]] || return 0
+
+    local DROPBEAR_PORTS=""
+    if [[ -f "$DROPBEAR_CONFIG_FILE" ]]; then
+        # shellcheck disable=SC1090
+        source "$DROPBEAR_CONFIG_FILE"
+    fi
+    [[ -z "$DROPBEAR_PORTS" ]] && DROPBEAR_PORTS="109,143"
+
+    local port_args="" tok
+    for tok in $(echo "$DROPBEAR_PORTS" | tr ',' ' '); do
+        [[ "$tok" =~ ^[0-9]+$ ]] && port_args+=" -p ${tok}"
+    done
+    [[ -z "$port_args" ]] && port_args=" -p 109 -p 143"
+
+    local banner_arg="" new_sha="none"
+    if [[ -s "$SSH_BANNER_FILE" ]] && (is_static_ssh_banner_enabled || is_dynamic_ssh_banner_enabled); then
+        if _build_dropbear_banner_file "$SSH_BANNER_FILE" "$DROPBEAR_BANNER_FILE"; then
+            banner_arg=" -b ${DROPBEAR_BANNER_FILE}"
+            new_sha=$(sha256sum "$DROPBEAR_BANNER_FILE" 2>/dev/null | awk '{print $1}')
+        fi
+    else
+        rm -f "$DROPBEAR_BANNER_FILE" 2>/dev/null || true
+    fi
+
+    local desired_exec="ExecStart=${dropbear_bin} -F -E -w -g -R -K 20 -W 65536${banner_arg}${port_args}"
+    local current_exec="" old_sha=""
+    current_exec=$(grep '^ExecStart=' "$DROPBEAR_SERVICE_FILE" 2>/dev/null | head -n 1)
+    [[ -f "$DB_DIR/.dropbear_banner.sha256" ]] && old_sha=$(cat "$DB_DIR/.dropbear_banner.sha256" 2>/dev/null || true)
+
+    local needs_restart=0
+    if [[ "$current_exec" != "$desired_exec" ]]; then
+        cat > "$DROPBEAR_SERVICE_FILE" <<EOF
+[Unit]
+Description=Kabuti Autoscript Dropbear SSH Engine
+After=network.target
+
+[Service]
+Type=simple
+${desired_exec}
+Restart=always
+RestartSec=2s
+TimeoutStopSec=5s
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload &>/dev/null || true
+        needs_restart=1
+    fi
+    if [[ "$old_sha" != "$new_sha" ]]; then
+        mkdir -p "$DB_DIR" 2>/dev/null || true
+        printf "%s\n" "$new_sha" > "$DB_DIR/.dropbear_banner.sha256" 2>/dev/null || true
+        needs_restart=1
+    fi
+    if [[ "$force_restart" == "force" ]]; then
+        needs_restart=1
+    fi
+
+    if (( needs_restart == 1 )) && (systemctl is-active --quiet dropbear 2>/dev/null || systemctl is-enabled --quiet dropbear 2>/dev/null); then
+        systemctl restart dropbear --no-block &>/dev/null || true
+    fi
+    return 0
+}
+
+ensure_dropbear_mobile_keepalive() {
+    _sync_dropbear_banner
 }
 
 ensure_mobile_sysctl_tuning() {
@@ -1685,6 +1805,7 @@ setup_ssh_login_info() {
     fi
     disable_static_ssh_banner_in_sshd_config
     update_ssh_banners_config
+    _sync_dropbear_banner
     return 0
 }
 
@@ -2694,6 +2815,13 @@ set_ssh_banner_paste() {
     echo -e "\n${C_GREEN}✅ Static banner content saved.${C_RESET}"
     _enable_banner_in_sshd_config
     _restart_ssh
+    if [[ -f "$DROPBEAR_SERVICE_FILE" ]]; then
+        _sync_dropbear_banner force
+        echo -e "${C_GREEN}✅ Dropbear SSH banner reloaded.${C_RESET}"
+        if [[ "${DROPBEAR_BANNER_TRUNCATED:-0}" == "1" ]]; then
+            echo -e "${C_YELLOW}ℹ️ Note: Banner exceeded Dropbear's 2000-byte limit; a compact Dropbear copy was generated (OpenSSH keeps the full banner).${C_RESET}"
+        fi
+    fi
     echo -e "\nPress ${C_YELLOW}[Enter]${C_RESET} to return..." && read -r
 }
 
@@ -2730,6 +2858,10 @@ remove_ssh_banner() {
     disable_static_ssh_banner_in_sshd_config
     echo -e "${C_GREEN}✅ Banner disabled in configuration.${C_RESET}"
     _restart_ssh
+    if [[ -f "$DROPBEAR_SERVICE_FILE" ]]; then
+        _sync_dropbear_banner force
+        echo -e "${C_GREEN}✅ Dropbear SSH banner cleared and reloaded.${C_RESET}"
+    fi
     echo -e "\nPress ${C_YELLOW}[Enter]${C_RESET} to return..." && read -r
 }
 
@@ -4243,8 +4375,17 @@ install_dropbear() {
     fi
 
     ensure_dropbear_shells
-    touch "$SSH_BANNER_FILE" 2>/dev/null || true
-    chmod 644 "$SSH_BANNER_FILE" 2>/dev/null || true
+    mkdir -p "$DB_DIR"
+
+    local banner_arg="" new_sha="none"
+    if [[ -s "$SSH_BANNER_FILE" ]] && (is_static_ssh_banner_enabled || is_dynamic_ssh_banner_enabled); then
+        if _build_dropbear_banner_file "$SSH_BANNER_FILE" "$DROPBEAR_BANNER_FILE"; then
+            banner_arg=" -b ${DROPBEAR_BANNER_FILE}"
+            new_sha=$(sha256sum "$DROPBEAR_BANNER_FILE" 2>/dev/null | awk '{print $1}')
+        fi
+    else
+        rm -f "$DROPBEAR_BANNER_FILE" 2>/dev/null || true
+    fi
 
     local port_args=""
     local joined_ports=""
@@ -4261,7 +4402,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=${dropbear_bin} -F -E -w -g -R -K 20 -W 65536 -b ${SSH_BANNER_FILE}${port_args}
+ExecStart=${dropbear_bin} -F -E -w -g -R -K 20 -W 65536${banner_arg}${port_args}
 Restart=always
 RestartSec=2s
 TimeoutStopSec=5s
@@ -4271,10 +4412,10 @@ LimitNOFILE=65535
 WantedBy=multi-user.target
 EOF
 
-    mkdir -p "$DB_DIR"
     cat > "$DROPBEAR_CONFIG_FILE" <<EOF
 DROPBEAR_PORTS="${joined_ports}"
 EOF
+    printf "%s\n" "$new_sha" > "$DB_DIR/.dropbear_banner.sha256" 2>/dev/null || true
 
     systemctl daemon-reload
     systemctl enable dropbear.service &>/dev/null || true
@@ -4288,6 +4429,12 @@ EOF
     fi
 
     echo -e "\n${C_GREEN}✅ Dropbear SSH Engine is active on port(s): ${C_YELLOW}${joined_ports}${C_RESET}"
+    if [[ "${DROPBEAR_BANNER_TRUNCATED:-0}" == "1" ]]; then
+        echo -e "${C_YELLOW}ℹ️ Note: /etc/bannerssh exceeded Dropbear's 2000-byte limit; a compact Dropbear copy was generated.${C_RESET}"
+    fi
+    if is_dynamic_ssh_banner_enabled; then
+        echo -e "${C_YELLOW}ℹ️ Note: Dropbear only supports a static banner (≤2000B). Per-user Dynamic Account Banners require OpenSSH (:22).${C_RESET}"
+    fi
 
     local first_db_port="${db_ports[0]}"
     if [[ -f "$KABUTIPROXY_SERVICE_FILE" ]]; then
@@ -4323,7 +4470,7 @@ uninstall_dropbear() {
 
     systemctl stop dropbear.service &>/dev/null || true
     systemctl disable dropbear.service &>/dev/null || true
-    rm -f "$DROPBEAR_SERVICE_FILE" "$DROPBEAR_CONFIG_FILE" "$DROPBEAR_SESSION_MAP"
+    rm -f "$DROPBEAR_SERVICE_FILE" "$DROPBEAR_CONFIG_FILE" "$DROPBEAR_BANNER_FILE" "$DB_DIR/.dropbear_banner.sha256" "$DROPBEAR_SESSION_MAP"
     systemctl daemon-reload
 
     # If Kabuti Proxy was pointing to one of Dropbear's ports, safely revert it to OpenSSH (port 22)
@@ -4370,7 +4517,11 @@ dropbear_menu() {
             if [[ "$cur_bp" == "22" ]]; then
                 echo -e "  Kabuti Proxy Backend: ${C_CYAN}🔐 OpenSSH (127.0.0.1:22)${C_RESET}\n"
             else
-                echo -e "  Kabuti Proxy Backend: ${C_GREEN}⚡ Dropbear (127.0.0.1:${cur_bp})${C_RESET}\n"
+                echo -e "  Kabuti Proxy Backend: ${C_GREEN}⚡ Dropbear (127.0.0.1:${cur_bp})${C_RESET}"
+                if is_dynamic_ssh_banner_enabled; then
+                    echo -e "  ${C_YELLOW}⚠️ Dynamic per-user banners require OpenSSH (:22); Dropbear shows Static Banner only.${C_RESET}"
+                fi
+                echo
             fi
         else
             echo -e "  Kabuti Proxy Backend: ${C_GRAY}Not installed${C_RESET}\n"
@@ -4405,7 +4556,12 @@ dropbear_menu() {
                 ;;
             3)
                 ensure_dropbear_shells
-                systemctl restart dropbear &>/dev/null && echo -e "${C_GREEN}✅ Dropbear restarted.${C_RESET}" || echo -e "${C_RED}❌ Failed to restart Dropbear.${C_RESET}"
+                _sync_dropbear_banner force
+                if systemctl is-active --quiet dropbear 2>/dev/null; then
+                    echo -e "${C_GREEN}✅ Dropbear banner synced & service restarted.${C_RESET}"
+                else
+                    systemctl restart dropbear &>/dev/null && echo -e "${C_GREEN}✅ Dropbear restarted.${C_RESET}" || echo -e "${C_RED}❌ Failed to restart Dropbear.${C_RESET}"
+                fi
                 press_enter
                 ;;
             4) uninstall_dropbear; press_enter ;;
@@ -6423,7 +6579,15 @@ ssh_banner_menu() {
         esac
 
         echo -e "\n   ${C_TITLE}═════════════════[ ${C_BOLD}🎨 SSH BANNER MODE: ${banner_status} ${C_RESET}${C_TITLE}]═════════════════${C_RESET}"
-        echo -e "${C_DIM}Static mode uses 'Banner $SSH_BANNER_FILE'. Dynamic mode shows per-user account info.${C_RESET}"
+        echo -e "${C_DIM}Static mode uses 'Banner $SSH_BANNER_FILE' (OpenSSH & Dropbear ≤2000B). Dynamic mode is OpenSSH-only.${C_RESET}"
+        if [[ "$banner_mode" == "dynamic" && -f "$KABUTIPROXY_SERVICE_FILE" ]]; then
+            local _bm_bp
+            _bm_bp=$(_get_kabutiproxy_default_backend)
+            if [[ "$_bm_bp" != "22" ]]; then
+                echo -e "${C_YELLOW}⚠️ Kabuti Proxy currently routes to Dropbear (:${_bm_bp}), which cannot show per-user Dynamic banners.${C_RESET}"
+                echo -e "${C_DIM}   Switch proxy to OpenSSH ([18] → [2]) for Dynamic banners, or use [2] Static Banner for Dropbear.${C_RESET}"
+            fi
+        fi
         printf "     ${C_CHOICE}[ 1]${C_RESET} %-40s\n" "✨ Enable Dynamic Account Banner"
         printf "     ${C_CHOICE}[ 2]${C_RESET} %-40s\n" "📋 Paste or Replace Static Banner"
         printf "     ${C_CHOICE}[ 3]${C_RESET} %-40s\n" "👁️ View Current Static Banner"
@@ -6441,6 +6605,10 @@ ssh_banner_menu() {
                 if setup_ssh_login_info; then
                     echo -e "\n${C_GREEN}✅ Dynamic account banner enabled.${C_RESET}"
                     echo -e "${C_DIM}Users will now see their account info banner instead of the static banner.${C_RESET}"
+                    if [[ -f "$KABUTIPROXY_SERVICE_FILE" ]] && [[ "$(_get_kabutiproxy_default_backend)" != "22" ]]; then
+                        echo -e "${C_YELLOW}⚠️ Note: Kabuti Proxy is pointed to Dropbear, which does not support per-user Dynamic banners.${C_RESET}"
+                        echo -e "${C_YELLOW}   Switch Kabuti Proxy to OpenSSH (Protocol Manager → [18] → [2]) to show Dynamic banners on WS/CloudFront.${C_RESET}"
+                    fi
                 fi
                 press_enter
                 ;;
