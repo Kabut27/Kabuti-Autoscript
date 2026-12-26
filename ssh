@@ -3,7 +3,7 @@
 Port 22
 SyslogFacility AUTH
 LogLevel INFO
-LoginGraceTime 60
+LoginGraceTime 30
 PermitRootLogin yes
 StrictModes yes
 PubkeyAuthentication yes
@@ -17,10 +17,10 @@ X11Forwarding yes
 X11DisplayOffset 10
 PrintMotd no
 PrintLastLog yes
-TCPKeepAlive yes
+TCPKeepAlive no
 UseDNS no
-ClientAliveInterval 60
-ClientAliveCountMax 3
+ClientAliveInterval 20
+ClientAliveCountMax 4
 MaxStartups 1024:30:2048
 MaxSessions 1024
 AcceptEnv LANG LC_*

@@ -54,6 +54,9 @@ func startTestProxy(t *testing.T, cfg config) (string, func()) {
 	if cfg.dialTimeout == 0 {
 		cfg.dialTimeout = 2 * time.Second
 	}
+	if cfg.bannerWait == 0 {
+		cfg.bannerWait = 2 * time.Second
+	}
 	if cfg.idleTimeout == 0 {
 		cfg.idleTimeout = 2 * time.Second
 	}
@@ -329,5 +332,169 @@ func TestGracefulShutdownWithActiveTunnel(t *testing.T) {
 	stopProxy()
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Fatalf("graceful shutdown hung with active tunnel: %v", elapsed)
+	}
+}
+
+func startBannerServer(t *testing.T, banner string) (int, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				// Emulate Dropbear: immediately emit SSH banner + KEXINIT on TCP accept
+				_, _ = io.WriteString(conn, banner)
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port, func() { _ = ln.Close() }
+}
+
+func TestBannerHeldUntilClientSpeaksAfter101(t *testing.T) {
+	const fakeDropbearBanner = "SSH-2.0-dropbear_2025.89\r\nFAKE_KEXINIT"
+	backendPort, stopBackend := startBannerServer(t, fakeDropbearBanner)
+	defer stopBackend()
+
+	addr, stopProxy := startTestProxy(t, config{defaultPort: backendPort, bannerWait: 2 * time.Second})
+	defer stopProxy()
+
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	req := "GET /kabut HTTP/1.1\r\nHost: d2tdf98fk77bwh.cloudfront.net\r\nConnection: Upgrade\r\nUpgrade: Websocket\r\n\r\n"
+	if _, err := io.WriteString(conn, req); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate 180ms mobile latency before client reads HTTP 101 response
+	time.Sleep(180 * time.Millisecond)
+	_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	buf := make([]byte, 4096)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("expected 101 response, got err=%v", err)
+	}
+	got101 := string(buf[:n])
+	if !strings.Contains(got101, "101 Switching Protocols") {
+		t.Fatalf("expected 101 Switching Protocols, got %q", got101)
+	}
+	if strings.Contains(got101, "SSH-2.0-") {
+		t.Fatalf("backend SSH banner coalesced with HTTP 101 response: %q", got101)
+	}
+
+	// Ensure nothing else arrives while client hasn't started SSH yet
+	_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if n2, err2 := conn.Read(buf); n2 > 0 || err2 == nil {
+		t.Fatalf("expected backend banner to stay held before client speaks, got %q err=%v", string(buf[:n2]), err2)
+	}
+
+	// Now client sends its SSH-2.0 banner -> server banner must arrive immediately!
+	start := time.Now()
+	if _, err := io.WriteString(conn, "SSH-2.0-TrileadSSH2Java\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	var acc strings.Builder
+	for !strings.Contains(acc.String(), fakeDropbearBanner) {
+		m, rerr := conn.Read(buf)
+		if m > 0 {
+			acc.Write(buf[:m])
+		}
+		if rerr != nil {
+			t.Fatalf("failed reading held backend banner: got %q err=%v", acc.String(), rerr)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("held backend banner took too long after client spoke: %v", elapsed)
+	}
+}
+
+func TestBannerFallbackForServerFirstClients(t *testing.T) {
+	const fakeBanner = "SSH-2.0-dropbear_2025.89\r\n"
+	backendPort, stopBackend := startBannerServer(t, fakeBanner)
+	defer stopBackend()
+
+	addr, stopProxy := startTestProxy(t, config{defaultPort: backendPort, bannerWait: 150 * time.Millisecond})
+	defer stopProxy()
+
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	_, _ = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 1024)
+	n, err := conn.Read(buf)
+	if err != nil || !strings.Contains(string(buf[:n]), "101 Switching Protocols") {
+		t.Fatalf("expected 101 first, got %q err=%v", string(buf[:n]), err)
+	}
+	// Do not send any client bytes; fallback timer must release server banner around ~150ms.
+	start := time.Now()
+	n, err = conn.Read(buf)
+	if err != nil || !strings.Contains(string(buf[:n]), fakeBanner) {
+		t.Fatalf("expected fallback server banner, got %q err=%v", string(buf[:n]), err)
+	}
+	if elapsed := time.Since(start); elapsed < 100*time.Millisecond || elapsed > 600*time.Millisecond {
+		t.Fatalf("unexpected fallback banner delay: %v", elapsed)
+	}
+}
+
+func TestLoopbackSourceIPRotation(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	seenIPs := make(chan string, 16)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			host, _, _ := net.SplitHostPort(c.RemoteAddr().String())
+			seenIPs <- host
+			_ = c.Close()
+		}
+	}()
+	backendPort := ln.Addr().(*net.TCPAddr).Port
+
+	addr, stopProxy := startTestProxy(t, config{defaultPort: backendPort, bannerWait: 50 * time.Millisecond})
+	defer stopProxy()
+
+	unique := map[string]bool{}
+	for i := 0; i < 8; i++ {
+		c, err := net.DialTimeout("tcp", addr, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.WriteString(c, "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		buf := make([]byte, 256)
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		_, _ = c.Read(buf)
+		_ = c.Close()
+
+		select {
+		case ip := <-seenIPs:
+			unique[ip] = true
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for backend accept")
+		}
+	}
+	if len(unique) < 6 {
+		t.Fatalf("expected rotating loopback source IPs to avoid Dropbear MAX_UNAUTH_PER_IP=5, saw only %v", unique)
 	}
 }

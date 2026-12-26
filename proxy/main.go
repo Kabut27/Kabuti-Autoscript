@@ -26,7 +26,7 @@ import (
 
 const (
 	appName          = "Kabuti Proxy"
-	appVersion       = "1.0.0"
+	appVersion       = "1.1.0"
 	backendHeader    = "x-kabuti-backend-port"
 	websocketGUID    = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 	defaultRelaySize = 32 * 1024
@@ -42,6 +42,7 @@ type config struct {
 	headerTimeout  time.Duration
 	partialTimeout time.Duration
 	dialTimeout    time.Duration
+	bannerWait     time.Duration
 	idleTimeout    time.Duration
 	simple101      bool
 	verbose        bool
@@ -53,6 +54,7 @@ type server struct {
 	activeConns atomic.Int64
 	totalConns  atomic.Uint64
 	rejected    atomic.Uint64
+	dialSeq     atomic.Uint64
 	bufPool     sync.Pool
 	wg          sync.WaitGroup
 	mu          sync.Mutex
@@ -102,6 +104,7 @@ func parseConfig(args []string) (config, bool, error) {
 	headerTO := fs.Duration("header-timeout", 10*time.Second, "Timeout for reading initial HTTP upgrade headers")
 	partialTO := fs.Duration("partial-timeout", 1*time.Second, "Wait before accepting incomplete/split payloads without blank line")
 	dialTO := fs.Duration("dial-timeout", 5*time.Second, "Timeout for connecting to loopback backend")
+	bannerWait := fs.Duration("banner-wait", 2*time.Second, "Max wait for first client byte after 101 before forwarding backend banner (0 disables)")
 	idleTO := fs.Duration("idle-timeout", 30*time.Minute, "Idle timeout per tunnel direction (0 disables)")
 	simple101 := fs.Bool("simple-101", false, "Always reply plain HTTP/1.1 101 Switching Protocols without WebSocket accept header")
 	verbose := fs.Bool("verbose", false, "Enable per-connection debug logging")
@@ -163,6 +166,7 @@ func parseConfig(args []string) (config, bool, error) {
 		headerTimeout:  *headerTO,
 		partialTimeout: *partialTO,
 		dialTimeout:    *dialTO,
+		bannerWait:     *bannerWait,
 		idleTimeout:    *idleTO,
 		simple101:      *simple101,
 		verbose:        *verbose,
@@ -182,6 +186,7 @@ func printUsage() {
 	fmt.Println("      --header-timeout <DUR>  Initial header read timeout (default: 10s)")
 	fmt.Println("      --partial-timeout <DUR> Split/incomplete payload fallback wait (default: 1s)")
 	fmt.Println("      --dial-timeout <DUR>    Backend TCP dial timeout (default: 5s)")
+	fmt.Println("      --banner-wait <DUR>     Hold backend banner until client speaks after 101 (default: 2s)")
 	fmt.Println("      --idle-timeout <DUR>    Tunnel idle timeout (default: 30m)")
 	fmt.Println("      --simple-101            Reply plain 101 even when Sec-WebSocket-Key is sent")
 	fmt.Println("      --verbose               Log individual connections")
@@ -320,8 +325,29 @@ func tuneTCP(conn net.Conn) {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 		_ = tc.SetKeepAlive(true)
-		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+		_ = tc.SetKeepAlivePeriod(20 * time.Second)
 	}
+}
+
+func (s *server) dialUpstream(port int) (net.Conn, error) {
+	// Strict loopback-only upstream prevents SSRF to external networks.
+	upstreamAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	// Rotate loopback source IP across 127.0.1.1..127.0.254.254 (64,516 distinct IPs)
+	// so Dropbear's compile-time MAX_UNAUTH_PER_IP=5 and OpenSSH PerSourcePenalties
+	// never throttle concurrent WebSocket/CloudFront handshakes behind 127.0.0.1.
+	seq := s.dialSeq.Add(1)
+	b3 := byte(1 + ((seq / 254) % 254))
+	b4 := byte(1 + (seq % 254))
+	d := net.Dialer{
+		Timeout:   s.cfg.dialTimeout,
+		LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, b3, b4), Port: 0},
+	}
+	conn, err := d.Dial("tcp4", upstreamAddr)
+	if err == nil || errors.Is(err, syscall.ECONNREFUSED) {
+		return conn, err
+	}
+	// Graceful fallback to default 127.0.0.1 on non-Linux or restricted containers.
+	return net.DialTimeout("tcp", upstreamAddr, s.cfg.dialTimeout)
 }
 
 func (s *server) resolveBackendPort(headers map[string]string) (int, int, string) {
@@ -403,7 +429,7 @@ func (s *server) handleConn(client net.Conn) {
 
 	// Strict loopback-only upstream prevents SSRF to external networks
 	upstreamAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(targetPort))
-	upstream, err := net.DialTimeout("tcp", upstreamAddr, s.cfg.dialTimeout)
+	upstream, err := s.dialUpstream(targetPort)
 	if err != nil {
 		if s.cfg.verbose {
 			s.logger.Printf("dial failed client=%s upstream=%s err=%v", client.RemoteAddr(), upstreamAddr, err)
@@ -441,10 +467,39 @@ func (s *server) handleConn(client net.Conn) {
 
 func (s *server) relay(client net.Conn, clientReader io.Reader, upstream net.Conn) {
 	done := make(chan struct{}, 2)
+	clientReady := make(chan struct{})
+	var readyOnce sync.Once
+	markReady := func() {
+		readyOnce.Do(func() { close(clientReady) })
+	}
 
-	copyDir := func(dst net.Conn, src io.Reader, srcConn net.Conn) {
+	// Hold upstream->client forwarding until the client sends its first post-101
+	// tunnel byte (e.g. "SSH-2.0-...") or bannerWait elapses. This prevents
+	// Dropbear/OpenSSH's immediate SSH banner + KEXINIT from coalescing with the
+	// HTTP 101 response over high-latency mobile/CDN links (which causes Android
+	// HTTP Custom/Injector payload proxies to swallow the server banner and hit kexTimeout).
+	var bannerTimer *time.Timer
+	if s.cfg.bannerWait > 0 {
+		bannerTimer = time.AfterFunc(s.cfg.bannerWait, markReady)
+		defer bannerTimer.Stop()
+	} else {
+		markReady()
+	}
+
+	// Bound how long an upgraded socket can sit with zero post-101 client bytes
+	// so scanners/aborted retries do not hold backend unauth slots for 30 minutes.
+	preDataTimeout := s.cfg.idleTimeout
+	if preDataTimeout > 30*time.Second {
+		preDataTimeout = 30 * time.Second
+	}
+
+	var clientActive atomic.Bool
+
+	// Client -> Upstream
+	go func() {
 		defer func() {
-			if tc, ok := dst.(*net.TCPConn); ok {
+			markReady()
+			if tc, ok := upstream.(*net.TCPConn); ok {
 				_ = tc.CloseWrite()
 			}
 			done <- struct{}{}
@@ -453,16 +508,60 @@ func (s *server) relay(client net.Conn, clientReader io.Reader, upstream net.Con
 		defer s.bufPool.Put(bufPtr)
 		buf := *bufPtr
 		for {
-			if s.cfg.idleTimeout > 0 {
-				_ = srcConn.SetReadDeadline(time.Now().Add(s.cfg.idleTimeout))
+			if !clientActive.Load() {
+				if preDataTimeout > 0 {
+					_ = client.SetReadDeadline(time.Now().Add(preDataTimeout))
+				}
+			} else if s.cfg.idleTimeout > 0 {
+				_ = client.SetReadDeadline(time.Now().Add(s.cfg.idleTimeout))
 			}
-			n, rerr := src.Read(buf)
+			n, rerr := clientReader.Read(buf)
+			if n > 0 {
+				clientActive.Store(true)
+				if s.cfg.idleTimeout > 0 {
+					now := time.Now()
+					_ = upstream.SetWriteDeadline(now.Add(s.cfg.idleTimeout))
+					_ = upstream.SetReadDeadline(now.Add(s.cfg.idleTimeout))
+				}
+				if _, werr := upstream.Write(buf[:n]); werr != nil {
+					_ = client.Close()
+					return
+				}
+				markReady()
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	// Upstream -> Client
+	go func() {
+		defer func() {
+			if tc, ok := client.(*net.TCPConn); ok {
+				_ = tc.CloseWrite()
+			}
+			done <- struct{}{}
+		}()
+		<-clientReady
+		bufPtr := s.bufPool.Get().(*[]byte)
+		defer s.bufPool.Put(bufPtr)
+		buf := *bufPtr
+		for {
+			if s.cfg.idleTimeout > 0 {
+				_ = upstream.SetReadDeadline(time.Now().Add(s.cfg.idleTimeout))
+			}
+			n, rerr := upstream.Read(buf)
 			if n > 0 {
 				if s.cfg.idleTimeout > 0 {
-					_ = dst.SetWriteDeadline(time.Now().Add(s.cfg.idleTimeout))
+					now := time.Now()
+					_ = client.SetWriteDeadline(now.Add(s.cfg.idleTimeout))
+					if clientActive.Load() {
+						_ = client.SetReadDeadline(now.Add(s.cfg.idleTimeout))
+					}
 				}
-				if _, werr := dst.Write(buf[:n]); werr != nil {
-					_ = srcConn.Close()
+				if _, werr := client.Write(buf[:n]); werr != nil {
+					_ = upstream.Close()
 					return
 				}
 			}
@@ -470,12 +569,10 @@ func (s *server) relay(client net.Conn, clientReader io.Reader, upstream net.Con
 				return
 			}
 		}
-	}
+	}()
 
-	go copyDir(upstream, clientReader, client)
-	go copyDir(client, upstream, upstream)
 	<-done
-	drainTimer := time.AfterFunc(5*time.Second, func() {
+	drainTimer := time.AfterFunc(3*time.Second, func() {
 		_ = client.Close()
 		_ = upstream.Close()
 	})

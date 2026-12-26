@@ -834,7 +834,7 @@ setup_limiter_service() {
     # Combined limiter + bandwidth monitoring
     cat > "$LIMITER_SCRIPT" << 'EOF'
 #!/bin/bash
-# Kabuti Autoscript limiter version 2026-12-24.4
+# Kabuti Autoscript limiter version 2026-12-26.1
 DB_FILE="/etc/kabuti-autoscript/users.db"
 BW_DIR="/etc/kabuti-autoscript/bandwidth"
 PID_DIR="$BW_DIR/pidtrack"
@@ -847,6 +847,25 @@ CONN_LOCK_DURATION=60
 
 mkdir -p "$BW_DIR" "$PID_DIR"
 shopt -s nullglob
+
+# Persist per-PID I/O snapshots across scan cycles to tell dead/half-open mobile
+# reconnect ghosts (0 traffic in last scan) apart from active multi-login sharing.
+declare -A prev_pid_io=()
+
+read_pid_io() {
+    local io_file="/proc/$1/io" rchar=0 wchar=0 key value
+    if [[ -r "$io_file" ]]; then
+        while read -r key value; do
+            case "$key" in
+                rchar:) rchar=${value:-0} ;;
+                wchar:) wchar=${value:-0} ;;
+            esac
+        done < "$io_file"
+        echo $((rchar + wchar))
+    else
+        echo 0
+    fi
+}
 
 log_strike_event() {
     local u="$1" action="$2" count="$3" thresh="$4" detail="$5"
@@ -932,11 +951,12 @@ while true; do
     dynamic_banners_enabled=false
 
     # Reset associative arrays each cycle (unset first to avoid stale data)
-    unset session_pids locked_users uid_to_user loginuid_pids
+    unset session_pids locked_users uid_to_user loginuid_pids cur_cycle_pids
     declare -A session_pids=()
     declare -A locked_users=()
     declare -A uid_to_user=()
     declare -A loginuid_pids=()
+    declare -A cur_cycle_pids=()
 
     while IFS=: read -r username _ uid _rest; do
         [[ -n "$username" && "$uid" =~ ^[0-9]+$ ]] && uid_to_user["$uid"]="$username"
@@ -1064,13 +1084,18 @@ while true; do
         [[ ! "$daily_bandwidth_gb" =~ ^[0-9]+\.?[0-9]*$ ]] && daily_bandwidth_gb=0
 
         # CRITICAL: unset before declare to reset per-user (bash declare is function-scoped)
-        unset unique_pids
+        unset unique_pids cur_pid_io
         declare -A unique_pids=()
+        declare -A cur_pid_io=()
 
         # Use ONLY ps-based session_pids for connection counting.
         # loginuid_pids can double-count (root-owned sshd has user's loginuid on Ubuntu 24)
         for pid in ${session_pids[$user]}; do
-            [[ "$pid" =~ ^[0-9]+$ ]] && unique_pids["$pid"]=1
+            if [[ "$pid" =~ ^[0-9]+$ ]]; then
+                unique_pids["$pid"]=1
+                cur_cycle_pids["$pid"]=1
+                cur_pid_io["$pid"]=$(read_pid_io "$pid")
+            fi
         done
 
         online_count=${#unique_pids[@]}
@@ -1107,67 +1132,91 @@ while true; do
 
         [[ "$limit" =~ ^[0-9]+$ ]] || limit=1
         if (( online_count > limit )); then
-            # Kill only the EXCESS sessions, keep the oldest ones alive
-            sorted_pids=()
+            # Evict the OLDEST excess sessions and keep the NEWEST ones alive.
+            # This prevents half-open zombie sessions left behind by Android phone
+            # calls / 4G<->H+ switches from killing the user's fresh reconnection.
+            sorted_entries=()
             for pid in "${!unique_pids[@]}"; do
-                sorted_pids+=("$pid")
+                p_st=0
+                if [[ -r "/proc/$pid/stat" ]]; then
+                    p_st=$(sed 's/^.*)//' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}')
+                    [[ "$p_st" =~ ^[0-9]+$ ]] || p_st=0
+                fi
+                sorted_entries+=("${p_st} ${pid}")
             done
-            IFS=$'\n' sorted_pids=($(sort -n <<<"${sorted_pids[*]}")); unset IFS
+            IFS=$'\n' sorted_entries=($(printf '%s\n' "${sorted_entries[@]}" | sort -k1,1n -k2,2n)); unset IFS
 
-            for (( i=limit; i<${#sorted_pids[@]}; i++ )); do
-                kill -9 "${sorted_pids[$i]}" &>/dev/null
-            done
-
-            # Remove killed PIDs from unique_pids so bandwidth tracking is correct
-            for (( i=limit; i<${#sorted_pids[@]}; i++ )); do
-                unset unique_pids["${sorted_pids[$i]}"]
+            excess=$(( online_count - limit ))
+            active_evicted=0
+            for (( i=0; i<excess; i++ )); do
+                ep="${sorted_entries[$i]#* }"
+                is_ghost=0
+                if [[ -n "${prev_pid_io[$ep]+x}" ]]; then
+                    ep_prev="${prev_pid_io[$ep]}"
+                    ep_cur="${cur_pid_io[$ep]:-0}"
+                    if (( ep_cur >= ep_prev && ep_cur - ep_prev < 4096 )); then
+                        is_ghost=1
+                    fi
+                fi
+                (( is_ghost == 0 )) && active_evicted=$((active_evicted + 1))
+                kill -9 "$ep" &>/dev/null
+                unset unique_pids["$ep"]
+                unset prev_pid_io["$ep"]
             done
             online_count=${#unique_pids[@]}
 
-            # Smart Multi-Login Strike System (with 30s per-user cooldown)
-            STRIKE_ENABLED=1; STRIKE_WINDOW_MIN=60; STRIKE_TEMP_LOCK_MIN=15; STRIKE_BAN_THRESHOLD=3
-            if [[ -f "$STRIKES_CONF" ]]; then
-                # shellcheck disable=SC1090
-                source "$STRIKES_CONF"
-            fi
-            if [[ "$STRIKE_ENABLED" == "1" || "$STRIKE_ENABLED" == "true" ]]; then
-                strike_file="$BW_DIR/${user}.strikes"
-                cutoff=$((current_ts - STRIKE_WINDOW_MIN * 60))
-                last_strike=0
-                kept_strikes=()
-                if [[ -f "$strike_file" ]]; then
-                    while read -r st_ts; do
-                        if [[ "$st_ts" =~ ^[0-9]+$ ]] && (( st_ts >= cutoff )); then
-                            kept_strikes+=("$st_ts")
-                            (( st_ts > last_strike )) && last_strike=$st_ts
-                        fi
-                    done < "$strike_file"
+            # Smart Multi-Login Strike System (with 30s per-user cooldown).
+            # Skip strike penalties when only idle/half-open reconnect ghosts were evicted.
+            if (( active_evicted > 0 )); then
+                STRIKE_ENABLED=1; STRIKE_WINDOW_MIN=60; STRIKE_TEMP_LOCK_MIN=15; STRIKE_BAN_THRESHOLD=3
+                if [[ -f "$STRIKES_CONF" ]]; then
+                    # shellcheck disable=SC1090
+                    source "$STRIKES_CONF"
                 fi
-                if (( current_ts - last_strike >= 30 )); then
-                    kept_strikes+=("$current_ts")
-                    printf "%s\n" "${kept_strikes[@]}" > "$strike_file"
-                    s_count=${#kept_strikes[@]}
-                    if (( s_count >= STRIKE_BAN_THRESHOLD )); then
-                        usermod -L "$user" &>/dev/null
-                        kill_user_sessions "$user"
-                        touch "$BW_DIR/${user}.strike_banned"
-                        rm -f "$BW_DIR/${user}.strike_until"
-                        locked_users["$user"]=1
-                        online_count=0
-                        log_strike_event "$user" "auto_lock" "$s_count" "$STRIKE_BAN_THRESHOLD" "perm_lock_multi_login"
-                    elif (( s_count >= 2 )); then
-                        usermod -L "$user" &>/dev/null
-                        kill_user_sessions "$user"
-                        echo "$((current_ts + STRIKE_TEMP_LOCK_MIN * 60))" > "$BW_DIR/${user}.strike_until"
-                        locked_users["$user"]=1
-                        online_count=0
-                        log_strike_event "$user" "temp_lock" "$s_count" "$STRIKE_BAN_THRESHOLD" "temp_lock_${STRIKE_TEMP_LOCK_MIN}m"
-                    else
-                        log_strike_event "$user" "warn_kick" "$s_count" "$STRIKE_BAN_THRESHOLD" "excess_session_kicked"
+                if [[ "$STRIKE_ENABLED" == "1" || "$STRIKE_ENABLED" == "true" ]]; then
+                    strike_file="$BW_DIR/${user}.strikes"
+                    cutoff=$((current_ts - STRIKE_WINDOW_MIN * 60))
+                    last_strike=0
+                    kept_strikes=()
+                    if [[ -f "$strike_file" ]]; then
+                        while read -r st_ts; do
+                            if [[ "$st_ts" =~ ^[0-9]+$ ]] && (( st_ts >= cutoff )); then
+                                kept_strikes+=("$st_ts")
+                                (( st_ts > last_strike )) && last_strike=$st_ts
+                            fi
+                        done < "$strike_file"
+                    fi
+                    if (( current_ts - last_strike >= 30 )); then
+                        kept_strikes+=("$current_ts")
+                        printf "%s\n" "${kept_strikes[@]}" > "$strike_file"
+                        s_count=${#kept_strikes[@]}
+                        if (( s_count >= STRIKE_BAN_THRESHOLD )); then
+                            usermod -L "$user" &>/dev/null
+                            kill_user_sessions "$user"
+                            touch "$BW_DIR/${user}.strike_banned"
+                            rm -f "$BW_DIR/${user}.strike_until"
+                            locked_users["$user"]=1
+                            online_count=0
+                            log_strike_event "$user" "auto_lock" "$s_count" "$STRIKE_BAN_THRESHOLD" "perm_lock_multi_login"
+                        elif (( s_count >= 2 )); then
+                            usermod -L "$user" &>/dev/null
+                            kill_user_sessions "$user"
+                            echo "$((current_ts + STRIKE_TEMP_LOCK_MIN * 60))" > "$BW_DIR/${user}.strike_until"
+                            locked_users["$user"]=1
+                            online_count=0
+                            log_strike_event "$user" "temp_lock" "$s_count" "$STRIKE_BAN_THRESHOLD" "temp_lock_${STRIKE_TEMP_LOCK_MIN}m"
+                        else
+                            log_strike_event "$user" "warn_kick" "$s_count" "$STRIKE_BAN_THRESHOLD" "excess_session_kicked"
+                        fi
                     fi
                 fi
             fi
         fi
+
+        # Record I/O baseline of surviving sessions for next cycle's ghost detection
+        for pid in "${!unique_pids[@]}"; do
+            prev_pid_io["$pid"]="${cur_pid_io[$pid]:-0}"
+        done
 
         if $dynamic_banners_enabled; then
             days_left="N/A"
@@ -1330,6 +1379,11 @@ while true; do
         fi
     done < "$DB_FILE"
 
+    # Prune exited PIDs from in-memory I/O snapshot table
+    for old_p in "${!prev_pid_io[@]}"; do
+        [[ -n "${cur_cycle_pids[$old_p]+x}" ]] || unset prev_pid_io["$old_p"]
+    done
+
     sleep "$SCAN_INTERVAL"
 done
 EOF
@@ -1372,30 +1426,91 @@ EOF
 }
 
 ensure_sshd_high_concurrency_tuning() {
-    local marker="# Kabuti Autoscript SSH High-Concurrency Tuning v1"
+    local marker="# Kabuti Autoscript SSH High-Concurrency & Mobile Tuning v2"
     if [[ -f "$SSHD_TUNING_CONFIG" ]] && grep -Fqx "$marker" "$SSHD_TUNING_CONFIG" 2>/dev/null; then
         return 0
     fi
     mkdir -p /etc/ssh/sshd_config.d 2>/dev/null || return 0
+
+    # OpenSSH uses first-match-wins: update older Kabuti sshd_config defaults in place
+    # so 20s keepalives (80s call tolerance) and TCPKeepAlive no actually take effect.
+    local main_cfg="/etc/ssh/sshd_config"
+    local main_bak=""
+    if [[ -f "$main_cfg" ]]; then
+        main_bak=$(mktemp)
+        cp -p "$main_cfg" "$main_bak" 2>/dev/null || true
+        sed -i -E \
+            -e 's/^[[:space:]]*TCPKeepAlive[[:space:]]+yes[[:space:]]*$/TCPKeepAlive no/' \
+            -e 's/^[[:space:]]*ClientAliveInterval[[:space:]]+60[[:space:]]*$/ClientAliveInterval 20/' \
+            -e 's/^[[:space:]]*ClientAliveCountMax[[:space:]]+3[[:space:]]*$/ClientAliveCountMax 4/' \
+            -e 's/^[[:space:]]*LoginGraceTime[[:space:]]+60[[:space:]]*$/LoginGraceTime 30/' \
+            "$main_cfg" 2>/dev/null || true
+    fi
+
     cat > "$SSHD_TUNING_CONFIG" <<EOF
 $marker
 UseDNS no
+LoginGraceTime 30
+TCPKeepAlive no
+ClientAliveInterval 20
+ClientAliveCountMax 4
 MaxStartups 1024:30:2048
 MaxSessions 1024
 EOF
     chmod 644 "$SSHD_TUNING_CONFIG" 2>/dev/null || true
-    if command -v sshd &>/dev/null && ! sshd -t 2>/dev/null; then
-        rm -f "$SSHD_TUNING_CONFIG" 2>/dev/null || true
-        return 0
+
+    # Disable per-source throttling on OpenSSH 8.5+ / 9.8+ (all proxy traffic arrives via loopback)
+    if command -v sshd &>/dev/null; then
+        local opt_line
+        for opt_line in "PerSourceMaxStartups none" "PerSourcePenalties no"; do
+            echo "$opt_line" >> "$SSHD_TUNING_CONFIG"
+            if ! sshd -t 2>/dev/null; then
+                sed -i '$d' "$SSHD_TUNING_CONFIG" 2>/dev/null || true
+            fi
+        done
+        if ! sshd -t 2>/dev/null; then
+            rm -f "$SSHD_TUNING_CONFIG" 2>/dev/null || true
+            if [[ -n "$main_bak" && -f "$main_bak" ]]; then
+                cp -p "$main_bak" "$main_cfg" 2>/dev/null || true
+            fi
+            rm -f "$main_bak" 2>/dev/null || true
+            return 0
+        fi
     fi
+    rm -f "$main_bak" 2>/dev/null || true
     systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
 }
 
+ensure_dropbear_mobile_keepalive() {
+    if [[ -f "$DROPBEAR_SERVICE_FILE" ]] && grep -q -- ' -K 60 ' "$DROPBEAR_SERVICE_FILE" 2>/dev/null; then
+        sed -i 's/ -K 60 / -K 20 /g' "$DROPBEAR_SERVICE_FILE" 2>/dev/null || true
+        systemctl daemon-reload &>/dev/null || true
+        if systemctl is-active --quiet dropbear 2>/dev/null; then
+            systemctl restart dropbear --no-block &>/dev/null || true
+        fi
+    fi
+}
+
+ensure_mobile_sysctl_tuning() {
+    if [[ -f "$SYSCTL_BBR_FILE" ]] && ! grep -q '^net\.ipv4\.tcp_mtu_probing' "$SYSCTL_BBR_FILE" 2>/dev/null; then
+        cat >> "$SYSCTL_BBR_FILE" <<EOF
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_keepalive_time = 60
+net.ipv4.tcp_keepalive_intvl = 15
+net.ipv4.tcp_keepalive_probes = 6
+EOF
+        sysctl -p "$SYSCTL_BBR_FILE" >/dev/null 2>&1 || true
+    fi
+}
+
 sync_runtime_components_if_needed() {
-    local limiter_marker="# Kabuti Autoscript limiter version 2026-12-24.4"
+    local limiter_marker="# Kabuti Autoscript limiter version 2026-12-26.1"
     cleanup_legacy_bandwidth_runtime
     setup_trial_cleanup_script >/dev/null 2>&1
     ensure_sshd_high_concurrency_tuning >/dev/null 2>&1
+    ensure_dropbear_mobile_keepalive >/dev/null 2>&1
+    ensure_mobile_sysctl_tuning >/dev/null 2>&1
     if [[ ! -f "$LIMITER_SCRIPT" ]] || ! grep -Fqx "$limiter_marker" "$LIMITER_SCRIPT" 2>/dev/null; then
         setup_limiter_service >/dev/null 2>&1
     fi
@@ -3293,9 +3408,12 @@ defaults
     mode    tcp
     option  tcplog
     option  dontlognull
+    option  clitcpka
+    option  srvtcpka
     timeout connect 5s
     timeout client  24h
     timeout server  24h
+    timeout tunnel  24h
 
 # ====================================================================
 # TIER 1: PORT ${EDGE_PUBLIC_HTTP_PORT} (Cleartext Payloads & Raw SSH)
@@ -3303,7 +3421,7 @@ defaults
 frontend port_80_edge
     bind *:${EDGE_PUBLIC_HTTP_PORT}
     mode tcp
-    tcp-request inspect-delay 2s
+    tcp-request inspect-delay 5s
 
     acl is_ssh payload(0,7) -m bin 5353482d322e30
 
@@ -3319,7 +3437,7 @@ frontend port_80_edge
 frontend port_443_edge
     bind *:${EDGE_PUBLIC_TLS_PORT}
     mode tcp
-    tcp-request inspect-delay 2s
+    tcp-request inspect-delay 5s
 
     acl is_ssh payload(0,7) -m bin 5353482d322e30
     acl is_tls req.ssl_hello_type 1
@@ -3340,7 +3458,7 @@ frontend port_443_edge
 frontend internal_decryptor
     bind 127.0.0.1:${HAPROXY_INTERNAL_DECRYPT_PORT} ssl crt ${SSL_CERT_FILE}
     mode tcp
-    tcp-request inspect-delay 2s
+    tcp-request inspect-delay 5s
 
     acl is_ssh payload(0,7) -m bin 5353482d322e30
     tcp-request content accept if is_ssh
@@ -3883,7 +4001,7 @@ install_kabuti_proxy() {
     fi
 
     echo -e "\n${C_BLUE}🌐 Using mirrored Kabuti Proxy binary (Kabut27/Kabuti-Autoscript)...${C_RESET}"
-    SELECTED_VERSION="v1.0.0"
+    SELECTED_VERSION="v1.1.0"
 
     local ports
     read -p "👉 Enter port(s) for Kabuti Proxy (e.g., 8080 or 8080 8888) [8080]: " ports
@@ -3938,6 +4056,7 @@ ExecStart=$KABUTIPROXY_BINARY -p $ports
 Restart=always
 RestartSec=2s
 TimeoutStopSec=5s
+LimitNOFILE=65535
 
 [Install]
 WantedBy=default.target
@@ -4142,7 +4261,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=${dropbear_bin} -F -E -w -g -R -K 60 -W 65536 -b ${SSH_BANNER_FILE}${port_args}
+ExecStart=${dropbear_bin} -F -E -w -g -R -K 20 -W 65536 -b ${SSH_BANNER_FILE}${port_args}
 Restart=always
 RestartSec=2s
 TimeoutStopSec=5s
@@ -6789,6 +6908,11 @@ net.ipv4.tcp_congestion_control = bbr
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_keepalive_time = 60
+net.ipv4.tcp_keepalive_intvl = 15
+net.ipv4.tcp_keepalive_probes = 6
 fs.file-max = 2097152
 EOF
             cat > "$LIMITS_CONF_FILE" <<EOF
@@ -6878,7 +7002,7 @@ safe_updater_menu() {
                         if [[ -n "$old_sha" && "$old_sha" == "$new_sha" ]]; then
                             echo -e "${C_GREEN}✅ Kabuti Proxy ($kp_bin) already up to date (active sessions kept alive).${C_RESET}"
                         else
-                            sed -i '/^RestartSec=/a TimeoutStopSec=5s' "$KABUTIPROXY_SERVICE_FILE" 2>/dev/null || true
+                            grep -q '^TimeoutStopSec=' "$KABUTIPROXY_SERVICE_FILE" 2>/dev/null || sed -i '/^RestartSec=/a TimeoutStopSec=5s' "$KABUTIPROXY_SERVICE_FILE" 2>/dev/null || true
                             systemctl daemon-reload &>/dev/null || true
                             cp -f "$KABUTIPROXY_BINARY" "${KABUTIPROXY_BINARY}.bak" 2>/dev/null || true
                             install -m 0755 "$tmpd/$kp_bin" "$KABUTIPROXY_BINARY"
